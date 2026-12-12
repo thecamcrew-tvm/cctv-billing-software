@@ -55,29 +55,6 @@ export async function middleware(request) {
     return NextResponse.next();
   }
 
-  // Dashboard protection
-  if (pathname === "/admin/dashboard") {
-    // User must be authenticated
-    if (!isAuthenticated) {
-      return NextResponse.redirect(
-        new URL("/admin/login", request.url)
-      );
-    }
-
-    // Direct dashboard URL should open login
-    const fromLogin =
-      request.nextUrl.searchParams.get("fromLogin");
-
-    if (fromLogin !== "1") {
-      return NextResponse.redirect(
-        new URL("/admin/login", request.url)
-      );
-    }
-
-    // Allow dashboard after login
-    return NextResponse.next();
-  }
-
   // Protect remaining admin pages and billing APIs
   if (!isAuthenticated) {
     if (pathname.startsWith("/api/")) {

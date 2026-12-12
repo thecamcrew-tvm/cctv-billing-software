@@ -1300,3 +1300,58 @@
 @media (prefers-reduced-motion: reduce) {
   .page *, .page *::before, .page *::after { transition: none !important; }
 }
+/* Navigation scroll offset */
+
+.page :global(#services),
+.page :global(#about),
+.page :global(#contact) {
+  scroll-margin-top: 110px;
+}
+
+/* Navigation accessibility */
+
+.nav a:focus-visible {
+  outline: 2px solid #087f78;
+  outline-offset: 5px;
+  border-radius: 4px;
+}
+.nav .loginButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 12px 24px;
+  background: #087f78;
+  color: #ffffff;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.nav .loginButton:hover {
+  background: #d10707;
+  color: #ffffff;
+}
+
+.nav .loginButton::before,
+.nav .loginButton::after {
+  display: none;
+}
+
+.nav .loginButton svg {
+  flex-shrink: 0;
+  color: inherit;
+}
+
+.nav .loginButton:focus-visible {
+  outline: 2px solid #d10707;
+  outline-offset: 4px;
+}

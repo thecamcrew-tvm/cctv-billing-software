@@ -23,6 +23,7 @@ export default function AdminLogoutPage() {
         }
 
         if (active) {
+          try { sessionStorage.removeItem("cam-crew-latest-invoice"); } catch {}
           window.location.replace("/admin/login");
         }
       } catch (err) {

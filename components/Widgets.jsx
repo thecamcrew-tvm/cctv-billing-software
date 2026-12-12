@@ -215,7 +215,7 @@ export function SalesGraph({ invoices }) {
   );
 }
 
-export function PaymentAnalytics({ total, invoices }) {
+export function PaymentAnalytics({ invoices }) {
   const store = useStore();
   const records = asArray(invoices ?? store?.invoices);
   const methods = useMemo(() => {
@@ -258,8 +258,8 @@ export function PaymentAnalytics({ total, invoices }) {
             <div className="absolute inset-[20px] rounded-full border-[22px] border-[#edf1ec]" />
           )}
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-            <strong className="text-lg tracking-tight">{shortCurrency(hasBreakdown ? methods.paidTotal : asAmount(total))}</strong>
-            <span className="muted mt-1 text-xs">{hasBreakdown ? "Paid invoices" : "Total billed"}</span>
+            <strong className="text-lg tracking-tight">{shortCurrency(methods.paidTotal)}</strong>
+            <span className="muted mt-1 text-xs">Paid invoices</span>
           </div>
         </div>
         <div className="w-full min-w-[160px]">
@@ -311,7 +311,7 @@ export function SummaryCards({ invoices = [], customers = [], products = [] }) {
   );
 }
 
-export function RecentInvoices({ invoices = [], onView, onAll }) {
+export function RecentInvoices({ invoices = [], onView, onAll, canOpen = true, canViewAll = true }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
   const [sortBy, setSortBy] = useState("newest");
@@ -410,14 +410,14 @@ export function RecentInvoices({ invoices = [], onView, onAll }) {
           </div>
         </div>
 
-        <button
+        {canViewAll && <button
           type="button"
           onClick={() => onAll?.()}
           className="flex items-center gap-2 rounded-lg border border-[#dce9df] px-3 py-2 text-xs font-bold text-[#087347] transition hover:bg-[#edf8f0]"
         >
           View All Invoices
           <ArrowRight size={15} />
-        </button>
+        </button>}
       </div>
 
       {/* Statistics */}
@@ -501,7 +501,7 @@ export function RecentInvoices({ invoices = [], onView, onAll }) {
                 "Amount",
                 "Payment",
                 "Status",
-                "Action",
+                ...(canOpen ? ["Action"] : []),
               ].map((heading) => (
                 <th
                   key={heading}
@@ -565,7 +565,7 @@ export function RecentInvoices({ invoices = [], onView, onAll }) {
                   </span>
                 </td>
 
-                <td className="px-4 py-4">
+                {canOpen && <td className="px-4 py-4">
                   <button
                     type="button"
                     onClick={() => onView?.(invoice.id)}
@@ -574,7 +574,7 @@ export function RecentInvoices({ invoices = [], onView, onAll }) {
                     <Eye size={14} />
                     View
                   </button>
-                </td>
+                </td>}
               </tr>
             ))}
           </tbody>
@@ -654,4 +654,4 @@ export function RecentInvoices({ invoices = [], onView, onAll }) {
     </div>
   );
 }
-export function QuickActions({go}){const actions=[['Create New Invoice',FileText,'new-invoice'],['View All Invoices',Files,'invoices'],['View Reports',ChartColumnIncreasing,'reports'],['Manage Products',Boxes,'products']];return <div className="panel p-5"><div className="flex items-center gap-2 mb-5"><ArrowUpRight size={22} className="text-[#066d43]"/><h2 className="card-heading">Quick Actions</h2></div><div className="grid grid-cols-2 gap-3">{actions.map(([name,Icon,id])=><button key={id} onClick={()=>go(id)} className="flex items-center text-left justify-between gap-2 border border-[#e4ebe3] hover:border-[#0d8a56] rounded-xl p-3 min-h-[81px]"><div className="icon-box !w-10 !h-10 shrink-0"><Icon size={21}/></div><strong className="flex-1 text-[12px] leading-5">{name}</strong><ArrowRight size={15} className="text-[#075c3b] shrink-0"/></button>)}</div></div>}
+export function QuickActions({go, allowed}){const actions=[['Create New Invoice',FileText,'new-invoice'],['View All Invoices',Files,'invoices'],['View Reports',ChartColumnIncreasing,'reports'],['Manage Products',Boxes,'products']].filter(([, , id]) => !allowed || allowed.includes(id));return <div className="panel p-5"><div className="flex items-center gap-2 mb-5"><ArrowUpRight size={22} className="text-[#066d43]"/><h2 className="card-heading">Quick Actions</h2></div><div className="grid grid-cols-2 gap-3">{actions.map(([name,Icon,id])=><button key={id} onClick={()=>go(id)} className="flex items-center text-left justify-between gap-2 border border-[#e4ebe3] hover:border-[#0d8a56] rounded-xl p-3 min-h-[81px]"><div className="icon-box !w-10 !h-10 shrink-0"><Icon size={21}/></div><strong className="flex-1 text-[12px] leading-5">{name}</strong><ArrowRight size={15} className="text-[#075c3b] shrink-0"/></button>)}</div></div>}

@@ -1,5 +1,5 @@
-import { cookies } from "next/headers";
-import { ADMIN_SESSION_COOKIE, verifyAdminSession } from "@/lib/adminSession";
+import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
+import { hasAdminPermission } from "@/lib/adminPermissions";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
 import { getSignedBillingRequestPhotoUrl } from "@/lib/billingRequestStorage";
 
@@ -11,11 +11,9 @@ function error(message, status) {
 }
 
 export async function GET(request) {
-  const secret = process.env.ADMIN_SESSION_SECRET || "";
-  if (secret.length < 32) return error("Admin session is not configured.", 401);
-  const store = await cookies();
-  const token = store.get(ADMIN_SESSION_COOKIE)?.value;
-  if (!(await verifyAdminSession(token, secret))) return error("Admin login required.", 401);
+  const context = await getCurrentBillingAdminContext();
+  if (!context) return error("Admin login required.", 401);
+  if (!hasAdminPermission(context, "service", "view")) return error("Service view permission required.", 403);
 
   const params = new URL(request.url).searchParams;
   // The Firestore document ID is authoritative; never accept a raw Cloudinary
@@ -32,7 +30,7 @@ export async function GET(request) {
 
   try {
     const doc = await getBillingDb().collection("billingClientRequests").doc(requestId).get();
-    if (!doc.exists) return error("Request not found.", 404);
+    if (!doc.exists || doc.data()?.deletingAt) return error("Request not found.", 404);
     const entry = (Array.isArray(doc.data()?.images) ? doc.data().images : [])[Number(rawIndex)];
     const publicId = String(entry?.publicId || "");
     if (entry?.storageProvider !== "cloudinary" ||

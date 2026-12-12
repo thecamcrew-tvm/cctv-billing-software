@@ -1,14 +1,16 @@
 
 import { NextResponse } from "next/server";
 
-import {
-  ADMIN_SESSION_COOKIE,
-} from "@/lib/adminSession";
+import { ADMIN_SESSION_COOKIE } from "@/lib/adminSession";
+import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
+import { writeAdminAuditLog } from "@/lib/adminAudit";
 
 export const runtime = "nodejs";
 
 export async function POST() {
   try {
+    const context = await getCurrentBillingAdminContext();
+    if (context) await writeAdminAuditLog(context, { action: "logout", module: "authentication", details: "Signed out." });
     const response = NextResponse.json(
       {
         success: true,

@@ -1,26 +1,28 @@
+import { applyServiceWorkUpdate, workSnapshot } from "@/lib/serviceWorkUpdates";
+import { GET as listServiceRequests, DELETE as deleteServiceRequest } from "../client-requests/route.js";
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { FieldValue } from "firebase-admin/firestore";
-import { ADMIN_SESSION_COOKIE, verifyAdminSession } from "@/lib/adminSession";
+import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
+import { hasAdminPermission } from "@/lib/adminPermissions";
+import { writeAdminAuditLog } from "@/lib/adminAudit";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
-import { uploadBillingRequestPhoto, deleteBillingRequestPhoto } from "@/lib/billingRequestStorage";
+import { uploadBillingRequestPhoto } from "@/lib/billingRequestStorage";
+import { checkRequestUpload, finishRequestUpload, prepareRequestUpload } from "@/lib/serviceRequestRecovery";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const COLLECTION = "billingClientRequests";
-const STATUSES = new Set(["new", "in_progress", "completed", "cancelled"]);
 const SERVICE_TYPES = new Set([
   "CCTV Installation", "CCTV Repair", "Maintenance / AMC",
   "Access Control", "Smart Automation", "Other Service",
 ]);
 
-async function requireAdmin() {
-  const secret = process.env.ADMIN_SESSION_SECRET || "";
-  if (secret.length < 32) return false;
-  const store = await cookies();
-  const token = store.get(ADMIN_SESSION_COOKIE)?.value;
-  return Boolean(await verifyAdminSession(token, secret));
+async function requireAdmin(action) {
+  const context = await getCurrentBillingAdminContext();
+  if (!context) return null;
+  if (!hasAdminPermission(context, "service", action)) return false;
+  return context;
 }
 
 function reply(value, status = 200) {
@@ -31,12 +33,6 @@ function reply(value, status = 200) {
 
 function asText(value, max) {
   return String(value ?? "").trim().slice(0, max);
-}
-
-function asIso(value) {
-  if (value && typeof value.toDate === "function") return value.toDate().toISOString();
-  if (value instanceof Date) return value.toISOString();
-  return null;
 }
 
 // Admin New Service supports JSON as well as private Cloudinary photo attachments.
@@ -125,48 +121,13 @@ async function readBody(request, { allowImages = false } = {}) {
   return { body, images };
 }
 
-export async function GET() {
-  if (!(await requireAdmin())) return reply({ error: "Admin login required." }, 401);
-  try {
-    const snapshot = await getBillingDb().collection(COLLECTION)
-      .orderBy("createdAt", "desc").limit(200).get();
-    const requests = snapshot.docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        name: asText(data.name, 100),
-        phone: asText(data.phone, 20),
-        email: asText(data.email, 150),
-        serviceType: asText(data.serviceType, 60),
-        city: asText(data.city, 120),
-        address: asText(data.address, 300),
-        description: asText(data.description, 2000),
-        reference: asText(data.reference, 40),
-        // Return original Firestore image indices.  Do not re-index after filtering:
-        // legacy/non-Cloudinary entries may otherwise point at the wrong image.
-        images: (Array.isArray(data.images) ? data.images : []).slice(0, 3)
-          .map((image, index) => image?.storageProvider === "cloudinary" && image?.publicId
-            ? {
-                index,
-                url: `/api/admin/client-requests/image?requestId=${encodeURIComponent(doc.id)}&index=${index}`,
-              }
-            : null)
-          .filter(Boolean),
-        preferredDate: data.preferredDate || "",
-        status: STATUSES.has(data.status) ? data.status : "new",
-        source: data.source || "public_website",
-        createdAt: asIso(data.createdAt),
-      };
-    });
-    return reply({ success: true, requests });
-  } catch (error) {
-    console.error("Admin service request GET failed:", error?.code, error?.message);
-    return reply({ error: "Unable to load requests. Check Firestore access permissions." }, 503);
-  }
+export async function GET(request) {
+  return listServiceRequests(request);
 }
 
 export async function POST(request) {
-  if (!(await requireAdmin())) return reply({ error: "Admin login required." }, 401);
+  const admin = await requireAdmin("create");
+  if (!admin) return reply({ error: admin === false ? "Service create permission required." : "Admin login required." }, admin === false ? 403 : 401);
   try {
     const { body, images } = await readBody(request, { allowImages: true });
     const name = asText(body.name, 100);
@@ -207,16 +168,16 @@ export async function POST(request) {
       checkedPhotos.push({ bytes, ...type });
     }
 
-    const ref = getBillingDb().collection(COLLECTION).doc();
+    const db = getBillingDb();
+    const ref = db.collection(COLLECTION).doc();
     const reference = `SR-${ref.id.slice(0, 10).toUpperCase()}`;
-    const uploadedIds = [];
+    const upload = await prepareRequestUpload(db, ref, checkedPhotos.length);
     const savedPhotos = [];
     try {
-      for (const photo of checkedPhotos) {
+      for (const [index, photo] of checkedPhotos.entries()) {
         const uploaded = await uploadBillingRequestPhoto({
-          requestId: ref.id, bytes: photo.bytes,
+          requestId: ref.id, bytes: photo.bytes, photoId: upload.photoIds[index],
         });
-        uploadedIds.push(uploaded.public_id);
         savedPhotos.push({
           storageProvider: "cloudinary",
           publicId: uploaded.public_id,
@@ -227,23 +188,27 @@ export async function POST(request) {
         });
       }
 
-      await ref.set({
+      const record = {
         reference, name, phone, email, serviceType, city, address, description,
         preferredDate: preferredDate || null,
         status: "new", source: "admin_entry", consentToContact: false,
         images: savedPhotos,
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
+      };
+
+      await db.runTransaction(async (transaction) => {
+        await checkRequestUpload(transaction, upload);
+        transaction.create(ref, record);
+        finishRequestUpload(transaction, upload);
       });
-    } catch (err) {
-      for (const publicId of uploadedIds) {
-        try { await deleteBillingRequestPhoto(publicId); }
-        catch (cleanupError) {
-          console.error("Cloudinary cleanup failed:", cleanupError?.message);
-        }
-      }
-      throw err;
+    } catch (error) {
+      // A lost acknowledgement can still mean the record and its images were committed.
+      const saved = await ref.get().catch(() => null);
+      if (!saved?.exists) throw error;
     }
+    await writeAdminAuditLog(admin, { action: "service.created", module: "service", targetId: ref.id, details: `Created service request ${reference}.` });
+    if (!hasAdminPermission(admin, "service", "view")) return reply({ success: true, id: ref.id }, 201);
     return reply({ success: true, id: ref.id, reference, imageCount: savedPhotos.length }, 201);
   } catch (error) {
     if (error?.status) return reply({ error: error.message }, error.status);
@@ -253,89 +218,75 @@ export async function POST(request) {
 }
 
 export async function PATCH(request) {
-  if (!(await requireAdmin())) return reply({ error: "Admin login required." }, 401);
-  try {
-    const { body } = await readBody(request);
-    const id = asText(body.id, 128);
-    const status = asText(body.status, 30);
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(id) || !STATUSES.has(status)) {
-      return reply({ error: "Invalid request ID or status." }, 400);
-    }
-    const doc = getBillingDb().collection(COLLECTION).doc(id);
-    const snapshot = await doc.get();
-    if (!snapshot.exists) return reply({ error: "Request not found." }, 404);
-    await doc.update({ status, updatedAt: FieldValue.serverTimestamp() });
-    return reply({ success: true, id, status });
-  } catch (error) {
-    if (error?.status) return reply({ error: error.message }, error.status);
-    console.error("Admin service request PATCH failed:", error?.code, error?.message);
-    return reply({ error: "Could not update service status." }, 503);
-  }
-}
+  const admin = await requireAdmin("update");
 
-// ==========================================================
-// DELETE — PERMANENTLY REMOVE A SERVICE REQUEST
-// Requires a valid billing admin session and an exact Firestore document ID.
-// Deleted records cannot be recovered from the dashboard.
-// ==========================================================
-export async function DELETE(request) {
-  if (!(await requireAdmin())) {
-    return reply({ error: "Admin login required." }, 401);
+  if (!admin) {
+    return reply({
+      error: admin === false
+        ? "Service update permission required."
+        : "Admin login required.",
+    }, admin === false ? 403 : 401);
   }
+
+  const canView = hasAdminPermission(admin, "service", "view");
+  const rejectChange = (message, status) => canView
+    ? httpError(message, status)
+    : httpError("Could not apply the service request change.");
 
   try {
     const { body } = await readBody(request);
+
     const id = asText(body.id, 128);
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) {
       return reply({ error: "Invalid service request ID." }, 400);
     }
+    const db = getBillingDb();
+    const docRef = db.collection(COLLECTION).doc(id);
+    const changedBy = {
+      id: asText(admin.id, 128), name: asText(admin.name, 100) || "Admin",
+      email: asText(admin.email, 150), role: asText(admin.role, 30),
+    };
 
-    const docRef = getBillingDb().collection(COLLECTION).doc(id);
-    const snapshot = await docRef.get();
-    if (!snapshot.exists) {
-      return reply({ error: "Service request not found. Refresh the list." }, 404);
+    const result = await applyServiceWorkUpdate({
+      db, docRef, body, changedBy,
+      rejectChange: rejectChange,
+    });
+
+    if (!result.replay) {
+      await writeAdminAuditLog(admin, {
+        action: result.auditAction,
+        module: "service",
+        targetId: id,
+        details: result.auditDetails,
+      });
     }
 
-    const saved = snapshot.data() || {};
-    const imageIds = (Array.isArray(saved.images) ? saved.images : [])
-      // A stored image reference is never taken from the request body.
-      // Only remove images in this request's own Cloudinary folder.
-      .filter((photo) => photo?.storageProvider === "cloudinary" &&
-        typeof photo?.publicId === "string" &&
-        photo.publicId.startsWith(`client-service-requests/${id}/`))
-      .map((photo) => photo.publicId);
-
-    // Remove the request first so a Cloudinary outage cannot leave a visible
-    // service request with its image references pointing at deleted files.
-    await docRef.delete();
-
-    let failedPhotoCount = 0;
-    for (const publicId of new Set(imageIds)) {
-      try {
-        const result = await deleteBillingRequestPhoto(publicId);
-        // Cloudinary normally returns { result: "ok" } or "not found".
-        if (!result || !["ok", "not found"].includes(result.result)) {
-          failedPhotoCount++;
-          console.error("Cloudinary photo cleanup returned an unexpected result:", id, result?.result);
-        }
-      } catch (cleanupError) {
-        failedPhotoCount++;
-        console.error("Service photo cleanup failed:", id, cleanupError?.message);
-      }
-    }
+    if (!canView) return reply({ success: true, id });
 
     return reply({
       success: true,
       id,
-      removedPhotoCount: new Set(imageIds).size - failedPhotoCount,
-      failedPhotoCount,
-      warning: failedPhotoCount
-        ? `Request deleted, but ${failedPhotoCount} Cloudinary photo(s) could not be removed. Delete them manually from Cloudinary.`
-        : null,
+      status: result.status,
+      ...workSnapshot(result.returnedEquipment
+        ? { ...result, latestEquipmentReturnedAt: (await docRef.get()).data()?.latestEquipmentReturnedAt }
+        : result),
+      historyId: result.historyId,
     });
   } catch (error) {
-    if (error?.status) return reply({ error: error.message }, error.status);
-    console.error("Admin service request DELETE failed:", error?.code, error?.message);
-    return reply({ error: "Could not delete the service request. Please retry." }, 503);
+    if (error?.status) {
+      return reply({ error: error.message }, error.status);
+    }
+
+    console.error(
+      "Admin service request PATCH failed:",
+      error?.code,
+      error?.message
+    );
+
+    return reply({ error: "Could not update service status." }, 503);
   }
+}
+
+export async function DELETE(request) {
+  return deleteServiceRequest(request);
 }

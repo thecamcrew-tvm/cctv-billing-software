@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
-import { isBillingAdmin } from "@/lib/billingServerAuth";
+import { getBillingAdminContext } from "@/lib/billingServerAuth";
+import { writeAdminAuditLog } from "@/lib/adminAudit";
 import {
   SECTION_COLLECTIONS,
   SETTINGS_DOC_PATH,
@@ -15,7 +16,9 @@ const reply = (body, status = 200) => NextResponse.json(body, {
 });
 
 export async function POST(request) {
-  if (!(await isBillingAdmin(request))) return reply({ error: "Login required." }, 401);
+  const context = await getBillingAdminContext(request);
+  if (!context) return reply({ error: "Login required." }, 401);
+  if (context.role !== "superadmin") return reply({ error: "Super Admin access required." }, 403);
 
   try {
     const payload = await request.json();
@@ -30,16 +33,14 @@ export async function POST(request) {
       return reply({ error: "Import supports up to 400 records. Contact a developer for a larger migration." }, 413);
     }
 
+    // Historical import preserves snapshots and is limited to initial setup.
     const db = getBillingDb();
-    const checks = await Promise.all([
-      ...Object.values(SECTION_COLLECTIONS).map((name) => db.collection(name).limit(1).get()),
-      db.doc(SETTINGS_DOC_PATH).get(),
-    ]);
-    if (checks.slice(0, 3).some((snap) => !snap.empty) || checks[3].exists) {
-      return reply({ error: "Firebase already contains billing data. Import was stopped to prevent overwriting it." }, 409);
-    }
-
-    const batch = db.batch();
+    assertPlainObject(state.settings || {});
+    const marker = db.doc("camCrewConfig/initialImport");
+    const imported = await db.runTransaction(async transaction => {
+      const checks = await Promise.all(Object.values(SECTION_COLLECTIONS).map(name => transaction.get(db.collection(name).limit(1))));
+      const [settings, priorImport] = await Promise.all([transaction.get(db.doc(SETTINGS_DOC_PATH)), transaction.get(marker)]);
+      if (checks.some(snapshot => !snapshot.empty) || settings.exists || priorImport.exists) return false;
     for (const [section, collectionName] of Object.entries(SECTION_COLLECTIONS)) {
       const seen = new Set();
       for (const record of state[section]) {
@@ -48,13 +49,15 @@ export async function POST(request) {
         assertValidRecordId(id);
         if (seen.has(id)) throw new Error(`Duplicate ${section} ID: ${id}`);
         seen.add(id);
-        batch.create(db.collection(collectionName).doc(id), record);
+        transaction.create(db.collection(collectionName).doc(id), record);
       }
     }
-    assertPlainObject(state.settings || {});
-    batch.create(db.doc(SETTINGS_DOC_PATH), state.settings || {});
-    batch.create(db.doc("camCrewConfig/initialImport"), { importedAt: new Date().toISOString() });
-    await batch.commit();
+      transaction.create(db.doc(SETTINGS_DOC_PATH), state.settings || {});
+      transaction.create(marker, { importedAt: new Date().toISOString() });
+      return true;
+    });
+    if (!imported) return reply({ error: "Firebase already contains billing data. Import was stopped to prevent overwriting it." }, 409);
+    await writeAdminAuditLog(context, { action: "billing.imported", module: "billing", details: `Imported ${total} billing records.` });
     return reply({ success: true, imported: total });
   } catch (error) {
     console.error("Billing import failed:", error);

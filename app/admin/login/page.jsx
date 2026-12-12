@@ -156,7 +156,7 @@ window.location.replace(
             <div className="cam-admin-feature-list">
               <div>
                 <ReceiptText size={20} />
-                <span>GST Billing &amp; Invoice Management</span>
+                <span>Billing &amp; Invoice Management</span>
               </div>
 
               <div>

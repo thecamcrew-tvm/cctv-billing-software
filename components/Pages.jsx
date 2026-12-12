@@ -1,47 +1,60 @@
 'use client';
-import { useState, useMemo, useEffect, useRef, useId } from 'react';
+import { useState, useMemo, useEffect, useRef, useId, useCallback } from 'react';
 import { useStore } from '@/lib/store';
+import { csvCell } from '@/lib/csv';
+import { createTemporaryId } from '@/lib/browserIds';
+import { useUnsavedInvoiceChanges } from '@/lib/useUnsavedInvoiceChanges';
+import BillClient from '@/app/bill/BillClient';
+import { baseQuantityMilli, catalogueSaleFields, defaultSellingOption, inventoryStatus, sellingOptions } from '@/lib/inventoryUnits';
+import InventoryControls from '@/components/billing/InventoryControls';
+import InventoryActions from '@/components/billing/InventoryActions';
+import { matchServiceCustomer } from '@/lib/serviceInvoice';
+import { businessDate } from '@/lib/serviceWorkCatalog';
+import { BILLING_PAYMENT_METHODS, exactBarcodeMatches, invoiceStockDetails, invoiceWhatsAppLink, isBillingDate, searchBillingProducts, spreadInvoiceDiscount } from '@/lib/smartBilling';
+import { configuredSellingRate, catalogSnapshot, invoiceLineAmounts, linePaise, paise, quantityMilli, storedHsn, unitLabel, unitSnapshot, validateHsn, validateUnit } from '@/lib/billingItems';
+import { BillingUnitFields, quantityAttributes } from './billing/BillingUnitFields';
 import { productPurchasePrice, maxAllowedLineDiscount, lineDiscountError, isServiceProduct } from '@/components/billingDiscountLimit';
 import { currency, shortCurrency, niceDate, isoToday } from '@/lib/data';
 import { SummaryCards, SalesGraph, PaymentAnalytics, RecentInvoices, QuickActions } from './Widgets';
-import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Settings as SettingsIcon, RotateCcw, Edit2, CalendarDays, X } from 'lucide-react';
-// Open the same bill design used after saving a new invoice.
-function openBillInvoice(invoiceId) {
-  if (!invoiceId) {
-    alert('Invoice number is missing.');
-    return;
+import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Settings as SettingsIcon, RotateCcw, Edit2, CalendarDays, X, ChevronDown, ChevronUp } from 'lucide-react';
+function InvoicePrintJob({ job, customers, settings, close }) {
+  const started = useRef(false);
+  const originalTitle = useRef(null);
+  const finish = useCallback(() => {
+    if (originalTitle.current !== null) document.title = originalTitle.current;
+    originalTitle.current = null;
+    close(null);
+  }, [close]);
+  useEffect(() => () => window.removeEventListener('afterprint', finish), [finish]);
+
+  function print() {
+    if (started.current) return;
+    started.current = true;
+    originalTitle.current = document.title;
+    document.title = `${job.draft ? 'DRAFT-' : ''}${job.invoice.id}`;
+    window.addEventListener('afterprint', finish, { once: true });
+    window.print();
   }
 
-  window.location.assign(`/bill?invoice=${encodeURIComponent(invoiceId)}`);
+  return <div className="invoice-print-only">
+    <BillClient invoice={job.invoice} customers={customers} settings={settings} canEdit={false}
+      draft={job.draft} onReady={print} printOnly />
+  </div>;
 }
 
-const blankCustomer = { name: '', company: '', phone: '', email: '', address: '', city: '', state: 'Kerala', pin: '', gstin: '' };
-const blankProduct = { number: '', name: '', category: 'CCTV Cameras', hsnSac: '', purchasePrice: '', price: '', salePrice: '', gst: 18, stock: '' };
+const blankCustomer = { name: '', company: '', phone: '', email: '', address: '', city: '', state: 'Kerala', pin: '' };
+const blankProduct = { number: '', name: '', category: 'CCTV Cameras', productType: '', sku: '', barcode: '', brand: '', model: '', purchasePrice: '', price: '', salePrice: '', stock: '', hsnSac: '', unit: 'nos', customUnit: '' };
 
 // Use the optional catalogue sale price when creating a NEW invoice line.
 // Preserve the original Unit Rate for products without a sale price.
 // A sale price of 0 is valid; an empty value means no sale price is set.
-function hasProductSalePrice(product) {
-  const value = product?.salePrice;
-  if (value === null || value === undefined || String(value).trim() === '') {
-    return false;
-  }
-  const amount = Number(value);
-  return Number.isFinite(amount) && amount >= 0;
-}
-
 function productInvoiceRate(product) {
-  if (hasProductSalePrice(product)) return Number(product.salePrice);
-  const unitRate = Number(product?.price);
-  return Number.isFinite(unitRate) && unitRate >= 0 ? unitRate : 0;
+  return configuredSellingRate(product, defaultSellingOption(product));
 }
 
-
-// Product stock is read from the existing Admin Products catalogue.
-// Missing stock values and Services are not treated as out-of-stock.
-// This warning is visual only; it does not decrement stock or block billing.
+// The catalogue supplies a preview warning. The billing transaction checks live stock.
 function productStockWarning(product, quantity = 1) {
-  if (!product || String(product.category || '').trim().toLowerCase().startsWith('service')) return null;
+  if (!product || isServiceProduct(product)) return null;
   const rawStock = product.stock;
   if (rawStock === null || rawStock === undefined || String(rawStock).trim() === '') return null;
   const available = Number(rawStock);
@@ -51,16 +64,9 @@ function productStockWarning(product, quantity = 1) {
   return null;
 }
 
-// Same per-line calculation used by the classic GST bill.
-function invoiceLineTotals(item) {
-  const qty = Number(item.qty) || 0;
-  const rate = Number(item.price) || 0;
-  const gross = Math.round((qty * rate + Number.EPSILON) * 100) / 100;
-  const discount = Math.min(gross, Math.max(0, Number(item.discount) || 0));
-  const taxable = Math.round((gross - discount + Number.EPSILON) * 100) / 100;
-  const tax = Math.round((taxable * (Number(item.gst) || 0) / 100 + Number.EPSILON) * 100) / 100;
-  return { gross, discount, taxable, tax, total: Math.round((taxable + tax + Number.EPSILON) * 100) / 100 };
-}
+// New invoices use a simple GST-free line calculation. Legacy GST fields are
+// read only to reproduce the original amount on previously issued invoices.
+const invoiceLineTotals = (item) => invoiceLineAmounts(item, true);
 
 const Field = ({ title, children }) =>
   <div>
@@ -105,7 +111,7 @@ const Button = ({
   );
 };
 /**
- * Search existing customers by name, company, phone or GSTIN.
+ * Search existing customers by name, company, phone or email.
  * Calls the existing selectCustomer(id) function in NewInvoice.
  */
 function SearchableCustomerSelect({ customers = [], selectedCustomer, onSelect }) {
@@ -119,7 +125,7 @@ function SearchableCustomerSelect({ customers = [], selectedCustomer, onSelect }
     const term = query.trim().toLowerCase();
     return customers
       .filter((customer) =>
-        [customer.name, customer.company, customer.phone, customer.gstin, customer.email]
+        [customer.name, customer.id, customer.company, customer.phone, customer.email]
           .some((value) => String(value ?? '').toLowerCase().includes(term))
       )
       .slice(0, 40);
@@ -234,7 +240,7 @@ function SearchableCustomerSelect({ customers = [], selectedCustomer, onSelect }
               >
                 <span className="block text-sm font-semibold text-[#165035]">{customer.name}</span>
                 <span className="mt-0.5 block text-xs text-[#68796d]">
-                  {[customer.phone, customer.company, customer.gstin ? `GSTIN: ${customer.gstin}` : '']
+                  {[customer.phone, customer.company]
                     .filter(Boolean).join(' · ') || 'Customer'}
                 </span>
               </button>
@@ -250,25 +256,54 @@ function SearchableCustomerSelect({ customers = [], selectedCustomer, onSelect }
   );
 }
 
-export function Dashboard({ go, view }) {
-  const { invoices, customers, products } = useStore();
+export function Dashboard({ go, view, admin }) {
+  const { invoices, customers, products, inventorySummary } = useStore();
+  const stockSummary = admin?.role === "superadmin" || admin?.permissions?.products?.view
+    ? products.reduce((summary, product) => {
+      const status = inventoryStatus(product);
+      if (Object.hasOwn(summary, status)) summary[status]++;
+      return summary;
+    }, { "In stock": 0, "Low stock": 0, "Out of stock": 0 })
+    : inventorySummary;
   return <>
     <div className="flex flex-wrap justify-between items-center gap-4 mb-6">
       <div className="border-l-4 border-[#cdaa34] pl-5">
-        <h1 className="text-[29px] md:text-[34px] font-bold tracking-tight text-[#063e2b]">Welcome Back, Admin!</h1>
+        <h1 className="text-[29px] md:text-[34px] font-bold tracking-tight text-[#063e2b]">Welcome Back, {admin?.name || "Admin"}!</h1>
         <p className="text-[13px] muted mt-1">Here's your business overview for today.</p>
       </div>
       <span className="flex gap-2 items-center bg-white border border-[#eee9da] rounded-xl px-4 py-3 shadow-sm text-xs font-semibold"><CalendarDays size={18} className="text-[#087747]" />{new Date().toLocaleDateString('en-GB', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' })}</span>
     </div>
     <SummaryCards invoices={invoices} customers={customers} products={products} />
-    <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr] gap-5 mt-5"><SalesGraph /><PaymentAnalytics total={invoices.length === 4 ? 125430 : invoices.reduce((s, i) => s + i.total, 0)} />
+    {stockSummary && <section aria-label="Inventory summary" className="mt-5 grid gap-3 sm:grid-cols-3">
+      {Object.entries(stockSummary).map(([label, count]) => <div className="panel p-4" key={label}>
+        <p className={label === "In stock" ? "muted" : "font-semibold text-amber-800"}>{label}</p>
+        <strong>{count}</strong>
+      </div>)}
+    </section>}
+    <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr] gap-5 mt-5"><SalesGraph /><PaymentAnalytics />
     </div>
-    <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr] gap-5 mt-5"><RecentInvoices invoices={invoices} onView={openBillInvoice} onAll={() => go('invoices')} /><QuickActions go={go} />
+    <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr] gap-5 mt-5"><RecentInvoices
+      invoices={invoices}
+      onView={view}
+      onAll={() => go('invoices')}
+      canOpen={admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true}
+      canViewAll={admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true}
+    /><QuickActions go={go} allowed={admin?.role === "superadmin" ? undefined : [
+      ...((admin?.permissions?.newInvoice?.view && admin?.permissions?.newInvoice?.create) || admin?.permissions?.invoices?.create ? ["new-invoice"] : []),
+      ...(admin?.permissions?.invoices?.view ? ["invoices"] : []),
+      ...(admin?.permissions?.reports?.view ? ["reports"] : []),
+      ...(admin?.permissions?.products?.view ? ["products"] : []),
+    ]} />
     </div>
   </>;
 }
-export function Invoices({ go, view }) {
-  const { invoices, customers, update } = useStore();
+export function Invoices({ go, view, admin }) {
+  const { invoices, customers, settings, update } = useStore();
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canCreate = isSuperAdmin || admin?.permissions?.invoices?.create === true || admin?.permissions?.newInvoice?.create === true;
+  const canPrint = isSuperAdmin || admin?.permissions?.invoices?.print === true || canCreate;
+  const canDelete = isSuperAdmin || admin?.permissions?.invoices?.delete === true;
+  const [printJob, setPrintJob] = useState(null);
   const [query, setQuery] = useState(''), [status, setStatus] = useState('All');
   useEffect(() => {
     const q = sessionStorage.getItem('cam-crew-search');
@@ -277,11 +312,13 @@ export function Invoices({ go, view }) {
       sessionStorage.removeItem('cam-crew-search');
     }
   }, []);
-  const filtered = invoices.filter(x => (status === 'All' || status === x.status) && [x.id, x.customerName, x.method].join(' ').toLowerCase().includes(query.toLowerCase())).sort((a, b) => b.date.localeCompare(a.date));
-  function remove(id) {
-    if (confirm(`Delete invoice ${id}?`)) update('invoices', a => a.filter(x => x.id !== id));
+  function removeInvoice(id) {
+    if (confirm(`Delete invoice ${id}?`)) update('invoices', invoices => invoices.filter(invoice => invoice.id !== id));
   }
-  return <><Top title="Invoices" subtitle="Manage, search, print and track customer invoices." action={<Button onClick={() => go('new-invoice')}><Plus size={17} />New Invoice</Button>} />
+  const filtered = invoices.filter(x => (status === 'All' || status === x.status) && [x.id, x.customerName, x.method].join(' ').toLowerCase().includes(query.toLowerCase())).sort((a, b) => b.date.localeCompare(a.date));
+  return <>
+    <div className={printJob ? "no-print" : undefined}>
+    <Top title="Invoices" subtitle="Manage, search, print and track customer invoices." action={canCreate ? <Button onClick={() => go('new-invoice')}><Plus size={17} />New Invoice</Button> : null} />
     <div className="panel p-4">
       <div className="flex gap-3 mb-4 flex-wrap">
         <div className="relative flex-1 min-w-[200px]"><Search size={17} className="absolute left-3 top-3 text-[#809084]" /><input className="field !pl-10" placeholder="Search invoice number or customer" value={query} onChange={e => setQuery(e.target.value)} />
@@ -308,8 +345,12 @@ export function Invoices({ go, view }) {
               <td>{x.method || '—'}</td>
               <td>
                 <div className="flex gap-2">
-                  <button title="View" onClick={() => openBillInvoice(x.id)} className="btn btn-outline !p-2"><Eye size={15} /></button>
-                  <button title="Delete" onClick={() => remove(x.id)} className="btn btn-danger !p-2"><Trash2 size={15} /></button>
+                  <button title="View" onClick={() => view(x.id)} className="btn btn-outline !p-2"><Eye size={15} /></button>
+                  {canPrint && <button type="button" title="Print" aria-label={`Print ${x.id}`} onClick={() => setPrintJob({ invoice: x })}
+                    className="btn btn-outline !p-2" disabled={Boolean(printJob)}><Printer size={15} /></button>}
+                  {canPrint && <button type="button" title="Choose Save as PDF in the browser dialog" aria-label={`Download PDF ${x.id}`}
+                    onClick={() => setPrintJob({ invoice: x })} className="btn btn-outline !p-2" disabled={Boolean(printJob)}><Download size={15} /></button>}
+                  {canDelete && !x.serviceRequestId && <button type="button" title="Delete" aria-label={`Delete ${x.id}`} onClick={() => removeInvoice(x.id)} className="btn btn-danger !p-2"><Trash2 size={15} /></button>}
                 </div>
               </td>
             </tr>
@@ -319,157 +360,179 @@ export function Invoices({ go, view }) {
       </div>
       {!filtered.length && <Empty text="No matching invoices found." />}
     </div>
+    </div>
+    {printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />}
   </>;
 }
-export function InvoiceDetails({ id, go }) {
-  const { invoices, customers, settings, update } = useStore();
-  const invoice = invoices.find(x => x.id === id);
-  if (!invoice) return (
-  <div>
-    <p>Invoice not found.</p>
-    <Button onClick={() => go('invoices')}>Back</Button>
-  </div>
-  );
-  const customer = customers.find(c => c.id === invoice.customerId);
-  const subtotal = invoice.items.reduce((s, i) => s + invoiceLineTotals(i).gross, 0);
-  const discount = invoice.items.reduce((s, i) => s + invoiceLineTotals(i).discount, 0);
-  const tax = invoice.items.reduce((s, i) => s + invoiceLineTotals(i).tax, 0);
-  const taxable = subtotal - discount;
-  const payable = Number(invoice.total);
+export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
+  const { invoices, customers, products, settings, update } = useStore();
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canEditInvoice = isSuperAdmin || admin?.permissions?.invoices?.update === true;
+  const canUpdate = isSuperAdmin || admin?.permissions?.invoices?.update === true || admin?.permissions?.payments?.update === true;
+  const canPrint = isSuperAdmin || admin?.permissions?.invoices?.print === true || admin?.permissions?.newInvoice?.create === true || admin?.permissions?.invoices?.create === true;
+  const invoice = invoices.find((item) => item.id === id);
+  const [editing, setEditing] = useState(false);
+  const [printJob, setPrintJob] = useState(null);
+  const startedPrint = useRef(false);
+  useEffect(() => {
+    if (autoPrint && canPrint && invoice && !startedPrint.current) {
+      startedPrint.current = true;
+      setPrintJob({ invoice });
+    }
+  }, [autoPrint, canPrint, invoice]);
+
   function markPaid() {
-    update('invoices', a => a.map(x => x.id === id ? { ...x, status: 'Paid', method: x.method || 'UPI' } : x));
+    update('invoices', (records) => records.map((item) => item.id === id ? { ...item, status: 'Paid', method: item.method || 'UPI' } : item));
   }
-  return <><Top title="Invoice Details" subtitle={invoice.id} action={
-    <div className="flex gap-2 flex-wrap no-print">
-      <Button kind="outline" onClick={() => go('invoices')}><ArrowLeft size={16} />Back</Button>{invoice.status !== 'Paid' && <Button kind="light" onClick={markPaid}><Check size={16} />Mark Paid</Button>}
-      <Button onClick={() => window.print()}><Printer size={16} />Print / Save PDF</Button>
+
+  return <>
+    <div className="no-print">
+      <Top title="Invoice Details" subtitle={id} action={
+        <div className="flex flex-wrap gap-2">
+          <Button kind="outline" onClick={() => go('invoices')}><ArrowLeft size={16} />Back</Button>
+          {invoice && canUpdate && invoice.status !== 'Paid' && <Button kind="light" onClick={markPaid} disabled={editing}><Check size={16} />Mark Paid</Button>}
+          {invoice && canPrint && <Button onClick={() => window.print()} disabled={editing}><Printer size={16} />Print / Save PDF</Button>}
+        </div>
+      } />
     </div>
-  } />
-    <div className="panel invoice-paper max-w-4xl mx-auto p-7 sm:p-11">
-      <div className="flex justify-between gap-6 items-start border-b pb-7">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="bg-[#03462f] text-white p-3 rounded-xl"><Receipt size={28} />
-            </div>
-            <div>
-              <h2 className="text-2xl font-extrabold text-[#063d2c]">{settings.company}</h2>
-              <p className="text-xs muted">{settings.subtitle}</p>
-            </div>
-          </div>
-          <p className="text-xs text-[#627367] mt-5 max-w-sm leading-6">{settings.address}<br />{settings.phone}{settings.email ? ` | ${settings.email}` : ''}{settings.gstin ? <><br />GSTIN: {settings.gstin}</> : null}</p>
-        </div>
-        <div className="text-right">
-          <div className="text-3xl font-extrabold tracking-wider text-[#0a5438]">INVOICE</div>
-          <p className="text-sm font-bold mt-3">{invoice.id}</p>
-          <p className="text-xs muted mt-1">Date: {niceDate(invoice.date)}</p>
-          <span className={`badge mt-3 ${invoice.status === 'Paid' ? 'badge-paid' : 'badge-pending'}`}>{invoice.status}</span>
-        </div>
-      </div>
-      <div className="my-8 grid sm:grid-cols-2 gap-6">
-        <div>
-          <h3 className="text-xs uppercase tracking-widest text-[#7a897f] font-bold mb-2">Bill To</h3>
-          <h4 className="font-bold text-lg">{invoice.customerName}</h4>
-          <p className="text-sm muted mt-1 leading-6">{customer?.address}<br />{customer?.pin}<br />{customer?.phone}<br />{customer?.gstin && `GSTIN: ${customer.gstin}`}</p>
-        </div>
-        <div className="sm:text-right">
-          <h3 className="text-xs uppercase tracking-widest text-[#7a897f] font-bold mb-2">Payment Method</h3>
-          <p className="font-semibold">{invoice.method || 'Payment pending'}</p>
-        </div>
-      </div>
-      <div className="table-wrap">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Sl#</th>
-              <th>Description of Goods / Services</th>
-              <th>HSN/SAC</th>
-              <th>Quantity</th>
-              <th>Rate</th>
-              <th>Discount</th>
-              <th>Amount</th>
-            </tr>
-          </thead>
-          <tbody>
-            {invoice.items.map((item, index) => (
-              <tr key={`${item.number}-${index}`}>
-                <td>{index + 1}</td>
-                <td>
-                  <strong>{item.name || '—'}</strong>
-                  {item.number && <span className="block text-xs muted">#{item.number}</span>}
-                </td>
-                <td>{item.hsnSac || '—'}</td>
-                <td>{Number(item.qty || 0).toFixed(3)}</td>
-                <td>{currency(item.price)}</td>
-                <td>{currency(item.discount || 0)}</td>
-                <td className="font-semibold">{currency(invoiceLineTotals(item).taxable)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <div className="flex justify-end mt-7">
-        <div className="w-full sm:w-72 space-y-3 text-sm">
-          <div className="flex justify-between">
-            <span className="muted">Subtotal</span>
-            <strong>{currency(subtotal)}</strong>
-          </div>
-          <div className="flex justify-between">
-            <span className="muted">Discount</span>
-            <strong>− {currency(discount)}</strong>
-          </div>
-          <div className="flex justify-between">
-            <span className="muted">Taxable Amount</span>
-            <strong>{currency(taxable)}</strong>
-          </div>
-          <div className="flex justify-between">
-            <span className="muted">GST</span>
-            <strong>{currency(tax)}</strong>
-          </div>
-          {Math.abs(payable - taxable - tax) > .01 &&
-            <div className="flex justify-between">
-              <span className="muted">Adjustment</span>
-              <strong>{currency(payable - taxable - tax)}</strong>
-            </div>
-          }
-          <div className="flex justify-between border-t pt-4 text-lg text-[#076a43]">
-            <strong>Total</strong>
-            <strong>{currency(payable)}</strong>
-          </div>
-        </div>
-      </div>
-      <div className="border-t mt-10 pt-5 text-xs muted leading-6">
-        <p>{settings.notes}</p>
-        <p className="mt-3">This invoice is generated by The Cam Crew_TVM billing management system.</p>
-      </div>
-    </div>
+    <div className={printJob ? "no-print" : undefined}>{invoice
+      ? <BillClient key={invoice.id} invoice={invoice} settings={settings} customers={customers} products={products}
+          canEdit={canEditInvoice} registerLeave={registerLeave} onEditingChange={setEditing}
+          saveSuppliedInvoice={(record) => update('invoices', (records) => records.map((item) => item.id === id ? record : item), { returnSaved: true })} />
+      : <Empty text="Invoice not found." />}</div>
+    {printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />}
   </>;
 }
-export function NewInvoice({ go, view }) {
+export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewService }) {
   const { products, customers, invoices, update, settings } = useStore();
+  const canViewInvoices = admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true;
 
   const [customerId, setCustomerId] = useState('');
-  const [date, setDate] = useState(isoToday());
+  const [defaultDate] = useState(() => businessDate());
+  const [date, setDate] = useState(defaultDate);
+  const [terms, setTerms] = useState('Due on Receipt');
+  const [dueDate, setDueDate] = useState('');
   const [status, setStatus] = useState('Pending');
   const [method, setMethod] = useState('UPI');
-  const [supplyType, setSupplyType] = useState('intra');
-  const [placeOfSupply, setPlaceOfSupply] = useState('Kerala');
   const [productQuery, setProductQuery] = useState('');
   const [showOptions, setShowOptions] = useState(false);
+  const [servicesOnly, setServicesOnly] = useState(false);
+  const [productIndex, setProductIndex] = useState(-1);
+  const productInput = useRef(null);
+  const productDropdownRef = useRef(null);
+  const productListRef = useRef(null);
+  const productSearchId = useId();
+  const productListId = `billing-product-results-${productSearchId}`;
+  const editor = useRef(null);
+  const successDialog = useRef(null);
+  const previewPane = useRef(null);
+  const [splitPreview, setSplitPreview] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [validationError, setValidationError] = useState('');
   const [items, setItems] = useState([]);
+  const [overallDiscount, setOverallDiscount] = useState('');
+  const [overallMode, setOverallMode] = useState('amount');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const [previewInvoice, setPreviewInvoice] = useState(null);
+  const [printJob, setPrintJob] = useState(null);
+  const [finalizedInvoice, setFinalizedInvoice] = useState(null);
+  const [actionMessage, setActionMessage] = useState('');
+  const [quickProduct, setQuickProduct] = useState(false);
+  const [removedItem, setRemovedItem] = useState(null);
+  useEffect(() => {
+    if (!removedItem) return;
+    const timeout = setTimeout(() => setRemovedItem(null), 8000);
+    return () => clearTimeout(timeout);
+  }, [removedItem]);
+  const [recentIds, setRecentIds] = useState([]);
+  const replacementId = useRef(null);
+  const canQuickAdd = admin?.role === 'superadmin' || admin?.permissions?.products?.create === true;
+  const [draftBaseline, setDraftBaseline] = useState(null);
+  const [draftReady, setDraftReady] = useState(false);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [autoSave, setAutoSave] = useState(false);
+  const draftRevision = useRef(null);
+  const serviceCustomerSuggested = useRef(false);
+  const [linkedService, setLinkedService] = useState(null);
+  const [serviceError, setServiceError] = useState('');
+  const draftResource = serviceRequestId ? `/api/billing/draft?service=${encodeURIComponent(serviceRequestId)}` : '/api/billing/draft';
+  const draftInFlight = useRef(false);
+  const cancelDialog = useRef(null);
+  const saveInFlight = useRef(false);
+  const attemptedInvoiceId = useRef(null);
+  const draftKey = `camcrew-invoice-draft:${admin?.id || ''}`;
   const [addCustomerOpen, setAddCustomerOpen] = useState(false);
   const [newCustomer, setNewCustomer] = useState({ ...blankCustomer });
   const [newCustomerError, setNewCustomerError] = useState('');
   const [stockMessage, setStockMessage] = useState('');
   const [discountNotice, setDiscountNotice] = useState('');
+  const editableInvoice = JSON.stringify({ customerId, date, terms, dueDate, status, method, items, notes, overallDiscount, overallMode });
+  const emptyInvoice = JSON.stringify({ customerId: '', date: defaultDate, terms: 'Due on Receipt', dueDate: '', status: 'Pending', method: 'UPI', items: [], notes: '', overallDiscount: '', overallMode: 'amount' });
+  const dirty = !finalizedInvoice && editableInvoice !== (draftBaseline ?? emptyInvoice);
+  useUnsavedInvoiceChanges(dirty, saving, registerLeave);
+  useEffect(() => {
+    if (finalizedInvoice && !printJob) successDialog.current?.showModal();
+  }, [finalizedInvoice, printJob]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadDraft() {
+      let draft;
+      try {
+        const response = await fetch(draftResource, { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Draft service is unavailable.');
+        if (cancelled) return;
+        draftRevision.current = data.revision;
+        setLinkedService(data.service || null);
+        draft = data.draft ?? (serviceRequestId ? null : JSON.parse(localStorage.getItem(draftKey) || 'null'));
+        if (draft) serviceCustomerSuggested.current = true;
+      } catch (error) {
+        if (!cancelled) {
+          if (serviceRequestId) setServiceError(error.message);
+          else setActionMessage('Drafts could not be loaded. Reopen the editor to retry.');
+        }
+      } finally {
+        if (!cancelled) setDraftReady(true);
+      }
+      if (cancelled || !Array.isArray(draft?.items)) return;
+      const restored = {
+        customerId: draft.customerId ?? '', date: draft.date || defaultDate, terms: draft.terms || 'Due on Receipt', dueDate: draft.dueDate || '',
+        status: draft.status === 'Paid' ? 'Paid' : 'Pending', method: draft.method || 'UPI',
+        items: draft.items.map(({ purchasePrice, ...item }) => item), notes: draft.notes ?? '', overallDiscount: draft.overallDiscount || '', overallMode: draft.overallMode === 'percent' ? 'percent' : 'amount',
+      };
+      setCustomerId(restored.customerId);
+      setDate(restored.date);
+      setTerms(restored.terms);
+      setDueDate(restored.dueDate);
+      setStatus(restored.status);
+      setMethod(restored.method);
+      restored.items = restored.items.map((item) => ({ ...item, _rowId: createTemporaryId() }));
+      setItems(restored.items);
+      setNotes(restored.notes);
+      setOverallDiscount(restored.overallDiscount);
+      setOverallMode(restored.overallMode);
+      setDraftBaseline(JSON.stringify(restored));
+      setActionMessage('Saved draft restored.');
+    }
+    void loadDraft();
+    return () => { cancelled = true; };
+  }, [draftKey, defaultDate, draftResource, serviceRequestId]);
+
+  useEffect(() => {
+    if (!linkedService || serviceCustomerSuggested.current) return;
+    serviceCustomerSuggested.current = true;
+    const match = matchServiceCustomer(linkedService, customers);
+    if (match) setCustomerId(String(match.id));
+  }, [linkedService, customers]);
 
   const selectedCustomer = customers.find(
     (customer) => String(customer.id) === String(customerId)
   );
 
   const invoiceNumber = useMemo(() => {
-    const year = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 4) : new Date().getFullYear();
+    const year = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 4) : defaultDate.slice(0, 4);
     const prefix = String(settings?.invoicePrefix || 'INV').trim() || 'INV';
     const prefixWithYear = `${prefix}-${year}-`;
     const numbers = invoices
@@ -479,38 +542,69 @@ export function NewInvoice({ go, view }) {
       .filter((value) => Number.isInteger(value) && value >= 0);
     const nextNumber = Math.max(24, ...numbers) + 1;
     return `${prefixWithYear}${String(nextNumber).padStart(3, '0')}`;
-  }, [date, invoices, settings?.invoicePrefix]);
+  }, [date, defaultDate, invoices, settings?.invoicePrefix]);
 
+  const productById = useMemo(() => new Map(products.map(product => [String(product.id), product])), [products]);
   const filteredProducts = useMemo(() => {
-    const query = productQuery.trim().toLowerCase();
-    if (!query) return products.slice(0, 8);
-    return products
-      .filter((product) =>
-        `${product.number || ''} ${product.name || ''} ${product.hsnSac || ''}`
-          .toLowerCase()
-          .includes(query)
-      )
-      .slice(0, 10);
-  }, [products, productQuery]);
+    const matches = searchBillingProducts(products, productQuery, servicesOnly);
+    if (productQuery.trim() || !recentIds.length) return matches.slice(0, 10);
+    const recent = recentIds.map(id => matches.find(product => String(product.id) === id)).filter(Boolean);
+    return [...recent, ...matches.filter(product => !recentIds.includes(String(product.id)))].slice(0, 10);
+  }, [products, productQuery, servicesOnly, recentIds]);
+  const activeProductIndex = showOptions && productIndex < filteredProducts.length ? productIndex : -1;
+  const activeProduct = filteredProducts[activeProductIndex];
+  const optionId = (product) => `${productListId}-${encodeURIComponent(product.id)}`;
+
+  const closeProductSearch = useCallback(() => {
+    replacementId.current = null;
+    setShowOptions(false);
+    setProductIndex(-1);
+  }, []);
+
+  useEffect(() => {
+    if (!showOptions) return;
+    function closeOnOutsidePointer(event) {
+      if (!productDropdownRef.current?.contains(event.target)) closeProductSearch();
+    }
+    document.addEventListener('pointerdown', closeOnOutsidePointer, true);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer, true);
+  }, [showOptions, closeProductSearch]);
+
+  useEffect(() => {
+    if (productIndex >= filteredProducts.length) setProductIndex(-1);
+    const list = productListRef.current;
+    const option = activeProductIndex >= 0 ? list?.children[activeProductIndex] : null;
+    if (!option) return;
+    if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
+    const bottom = option.offsetTop + option.offsetHeight;
+    if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [activeProductIndex, productIndex, filteredProducts.length]);
+  const stockDetails = useMemo(() => invoiceStockDetails(items, products), [items, products]);
+  const stockWarnings = stockDetails.warnings;
 
   const rows = useMemo(() => items.map(invoiceLineTotals), [items]);
   const subtotal = rows.reduce((sum, row) => sum + row.gross, 0);
   const discount = rows.reduce((sum, row) => sum + row.discount, 0);
-  const taxable = rows.reduce((sum, row) => sum + row.taxable, 0);
-  const gst = rows.reduce((sum, row) => sum + row.tax, 0);
-  const cgst = rows.reduce((sum, row) => sum + Math.round((row.tax / 2 + Number.EPSILON) * 100) / 100, 0);
-  const sgst = gst - cgst;
-  const grandTotal = Math.round((taxable + gst + Number.EPSILON) * 100) / 100;
+  const netPaise = Math.round(rows.reduce((sum, row) => sum + row.amount, 0) * 100);
+  const rawOverall = Number(overallDiscount || 0);
+  const requestedDiscount = overallMode === 'percent' ? Math.round(netPaise * rawOverall / 100) : Math.round(rawOverall * 100);
+  const capacities = items.map(item => {
+    const product = productById.get(item.productId);
+    return Math.max(0, Math.round((maxAllowedLineDiscount(item, item.sellingUnitId && !product?.costRestricted ? null : product) - Number(item.discount || 0)) * 100));
+  });
+  const allocation = rawOverall >= 0 && (overallMode !== 'percent' || rawOverall <= 100) && requestedDiscount <= netPaise
+    ? spreadInvoiceDiscount(requestedDiscount, capacities)
+    : null;
+  const grandTotal = (netPaise - (allocation ? requestedDiscount : 0)) / 100;
   const totalQty = items.reduce((sum, row) => sum + (Number(row.qty) || 0), 0);
 
   function selectCustomer(nextId) {
     setCustomerId(nextId);
-    const customer = customers.find((entry) => String(entry.id) === String(nextId));
-    if (customer) setPlaceOfSupply(customer.state || 'Kerala');
   }
 
   function openAddCustomer() {
-    setNewCustomer({ ...blankCustomer });
+    setNewCustomer(linkedService ? { ...blankCustomer, name: linkedService.name, phone: linkedService.phone,
+      email: linkedService.email, address: linkedService.address, city: linkedService.city } : { ...blankCustomer });
     setNewCustomerError('');
     setAddCustomerOpen(true);
   }
@@ -537,11 +631,6 @@ export function NewInvoice({ go, view }) {
       setNewCustomerError('Enter a valid email address, or leave it blank.');
       return;
     }
-    entry.gstin = entry.gstin.toUpperCase();
-    if (entry.gstin && !/^[0-9A-Z]{15}$/.test(entry.gstin)) {
-      setNewCustomerError('GSTIN should contain 15 letters/numbers, or be left blank.');
-      return;
-    }
 
     // Match an existing record rather than duplicating the same name and phone.
     const existing = entry.phone && customers.find((customer) =>
@@ -562,7 +651,6 @@ export function NewInvoice({ go, view }) {
     try {
       update('customers', (previous) => [...previous, customer]);
       setCustomerId(customer.id);
-      setPlaceOfSupply(customer.state || 'Kerala');
       setAddCustomerOpen(false);
       setNewCustomer({ ...blankCustomer });
       setNewCustomerError('');
@@ -577,52 +665,106 @@ export function NewInvoice({ go, view }) {
       alert('This catalogue product is missing a product number or name. Please update it in Products & Services.');
       return;
     }
-    setItems((previous) => {
-      const existingIndex = previous.findIndex(
-        (line) => line.number && line.number === product.number
-      );
-      if (existingIndex >= 0) {
-        return previous.map((line, index) =>
-          index === existingIndex ? { ...line, qty: Number(line.qty || 0) + 1 } : line
-        );
-      }
-      return [
-        ...previous,
-        {
-          _rowId: `product-${Date.now()}-${Math.random()}`,
-          number: String(product.number || ''),
-          name: String(product.name || ''),
-          hsnSac: String(product.hsnSac || ''),
-          qty: 1,
-          // Invoice captures the sale price at selection time. Updating the
-          // catalogue later does not change an existing invoice line.
-          price: productInvoiceRate(product),
-          purchasePrice: productPurchasePrice(product),
-          isService: isServiceProduct(product),
-          discount: 0,
-          gst: Number(product.gst) || 0,
-        },
-      ];
-    });
-    const currentQty = items.find((line) => String(line.number) === String(product.number))?.qty ?? 0;
-    const warning = productStockWarning(product, Number(currentQty) + 1);
-    setStockMessage(warning ? `${product.name}: ${warning}. Item highlighted in red.` : '');
+    const target = replacementId.current;
+    const rowId = target || createTemporaryId();
+    if (!target && items.length >= 100) return setStockMessage('An invoice can contain up to 100 items.');
+    const row = { _rowId: rowId, ...catalogSnapshot(product), qty: 1, discount: 0,
+      purchasePrice: productPurchasePrice(product), isService: isServiceProduct(product),
+      ...catalogueSaleFields(product), price: productInvoiceRate(product) };
+    setItems(previous => target ? previous.map(item => item._rowId === target ? row : item) : [...previous, row]);
+    replacementId.current = null;
+    setRecentIds(previous => [String(product.id), ...previous.filter(id => id !== String(product.id))].slice(0, 10));
+    setStockMessage('');
     setProductQuery('');
-    setShowOptions(false);
+    closeProductSearch();
+    requestAnimationFrame(() => document.getElementById('quantity-' + rowId)?.focus());
+  }
+
+  function openItemSearch(rowId = null, serviceOnly = false) {
+    replacementId.current = rowId;
+    setServicesOnly(serviceOnly);
+    setProductQuery('');
+    setProductIndex(-1);
+    setShowOptions(true);
+    productInput.current?.focus();
+    productInput.current?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function addItem() {
+    if (items.length >= 100) return setStockMessage('An invoice can contain up to 100 items.');
+    const rowId = createTemporaryId();
+    setItems(previous => [...previous, { _rowId: rowId, productId: '', name: '', unit: 'nos', qty: 1, price: null }]);
+    openItemSearch(rowId);
+  }
+
+  function duplicateItem(item, product) {
+    if (!product || items.length >= 100) return;
+    const option = sellingOptions(product).find(unit => unit.id === item.sellingUnitId);
+    if (item.sellingUnitId && !option) return setStockMessage('Select an active selling unit before duplicating this item.');
+    const duplicate = { ...item, ...catalogueSaleFields(product, option), _rowId: createTemporaryId(),
+      price: configuredSellingRate(product, option), discount: 0 };
+    setItems(previous => [...previous, duplicate]);
+  }
+
+  function moveItem(index, delta) {
+    setItems(previous => {
+      const next = [...previous];
+      [next[index], next[index + delta]] = [next[index + delta], next[index]];
+      return next;
+    });
+  }
+
+  function productSearchKey(event) {
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      if (event.key === 'Escape' && showOptions) event.preventDefault();
+      closeProductSearch();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      setShowOptions(true);
+      if (!filteredProducts.length) {
+        setProductIndex(-1);
+        return;
+      }
+      const last = filteredProducts.length - 1;
+      const next = event.key === 'ArrowDown' ? activeProductIndex + 1 : activeProductIndex < 0 ? last : activeProductIndex - 1;
+      setProductIndex(Math.max(0, Math.min(last, next)));
+      return;
+    }
+    if (event.key !== 'Enter' || event.repeat) return;
+    event.preventDefault();
+    const matches = activeProduct ? [] : exactBarcodeMatches(products, productQuery);
+    if (matches.length > 1) {
+      setShowOptions(true);
+      setStockMessage('Multiple products share this barcode. Select the intended product manually.');
+      return;
+    }
+    const product = activeProduct || matches[0];
+    if (!product) return;
+    const existing = !replacementId.current && matches.length && items.find((item) => item.productId === String(product.id));
+    if (existing) {
+      editor.current?.querySelector(`[data-item-id="${CSS.escape(existing._rowId)}"] input[aria-label="Line quantity"]`)?.focus();
+      setProductQuery('');
+      closeProductSearch();
+    } else {
+      addProduct(product);
+    }
   }
 
   function changeItem(rowId, key, value) {
     const target = items.find((item) => item._rowId === rowId);
     if (!target) return;
     const updated = { ...target, [key]: value };
-    const catalog = products.find((product) => String(product.number).trim().toLowerCase() === String(target.number).trim().toLowerCase());
+    const product = productById.get(target.productId);
+    const catalog = target.sellingUnitId && !product?.costRestricted ? null : product;
     const max = maxAllowedLineDiscount(updated, catalog);
     if (key === 'discount' && Number(value) > max) {
       setDiscountNotice(`Maximum allowed discount for ${target.name} is ₹${max.toFixed(2)}. The selling amount cannot fall below purchase price.`);
       updated.discount = max;
-    } else if ((key === 'qty' || key === 'price') && Number(updated.discount) > max) {
+    } else if (key === 'qty' && Number(updated.discount) > max) {
       updated.discount = max;
-      setDiscountNotice(`Discount adjusted to ₹${max.toFixed(2)} because the quantity or rate changed.`);
+      setDiscountNotice(`Discount adjusted to ₹${max.toFixed(2)} because the quantity changed.`);
     } else {
       setDiscountNotice('');
     }
@@ -630,52 +772,75 @@ export function NewInvoice({ go, view }) {
   }
 
   function removeItem(rowId) {
-    setItems((previous) => previous.filter((item) => item._rowId !== rowId));
+    const index = items.findIndex(item => item._rowId === rowId);
+    if (index < 0) return;
+    if (replacementId.current === rowId) replacementId.current = null;
+    setRemovedItem({ item: items[index], index });
+    setItems(previous => previous.filter(item => item._rowId !== rowId));
   }
 
-  function saveInvoice() {
-    if (saving) return;
-    if (!selectedCustomer) return alert('Please select a customer.');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return alert('Enter a valid invoice date.');
-    if (!items.length) return alert('Select at least one product from the catalogue.');
-    if (!String(placeOfSupply).trim()) return alert('Enter the place of supply.');
+  function prepareInvoice(number) {
+    const invalid = (message, selector) => {
+      setValidationError(message);
+      if (previewInvoice) setPreviewInvoice(null);
+      if (selector) requestAnimationFrame(() => editor.current?.querySelector(selector)?.focus());
+    };
+    if (!selectedCustomer) return invalid('Select a customer.', '[aria-label="Search and select customer"]');
+    if (!isBillingDate(date)) return invalid('Enter a valid invoice date.', '[aria-label="Invoice Date"]');
+    if (dueDate && (!isBillingDate(dueDate) || dueDate < date)) return invalid('The due date must be on or after the invoice date.', '[aria-label="Due Date"]');
+    if (!items.length) return invalid('Add at least one invoice item.', '[aria-label="Search by product number or name"]');
+    if (stockWarnings.size) return invalid(stockWarnings.values().next().value, '[aria-label="Line quantity"]');
+    if (!allocation) return invalid('Overall discount exceeds the remaining permitted discount.', '[aria-label="Overall discount"]');
+    try {
+      for (const item of items) {
+        if (!item.productId) throw new Error('Select a catalogue product or service for each line.');
+        if (item.price == null || item.price === '') throw new Error('Configure the selling price in Products & Services.');
+        if (item.sellingUnitId && productById.has(item.productId)) {
+          baseQuantityMilli(item.qty, { ...item, factor: item.conversionFactor, precision: item.quantityPrecision }, unitSnapshot(productById.get(item.productId)).unit);
+        }
+        validateHsn(item.hsnSac);
+        validateUnit(item);
+        linePaise(item.qty, item.price, item.discount || 0, item.unit);
+      }
+    } catch (error) { return invalid(error.message, '[aria-label="Line quantity"]'); }
     if (
       items.some((item) => {
         const quantity = Number(item.qty);
         const rate = Number(item.price);
         const lineDiscount = Number(item.discount);
-        const taxRate = Number(item.gst);
+        const product = productById.get(item.productId);
         return (
           !String(item.name || '').trim() ||
           !Number.isFinite(quantity) || quantity <= 0 ||
           !Number.isFinite(rate) || rate < 0 ||
           !Number.isFinite(lineDiscount) || lineDiscount < 0 ||
-          Boolean(lineDiscountError(item, products.find((product) => String(product.number).trim().toLowerCase() === String(item.number).trim().toLowerCase()))) ||
-          !Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100
+          Boolean(lineDiscountError(item, item.sellingUnitId && !product?.costRestricted ? null : product))
         );
       })
     ) {
-      return alert('Check each product: discount must not reduce its selling amount below the purchase price. Configure Purchase Price in Products & Services if missing.');
+      return invalid('Check item descriptions, quantities, rates and discounts. A discount cannot reduce an item below its purchase cost.');
     }
-    if (invoices.some((invoice) => invoice.id === invoiceNumber)) {
-      return alert('This invoice number already exists. Refresh and try again.');
+    if (invoices.some((invoice) => invoice.id === number)) {
+      return invalid('This invoice number already exists. Refresh and review the existing invoice.');
     }
+    setValidationError('');
+    return buildInvoice(number);
+  }
 
-    const normalizedItems = items.map(({ _rowId, ...item }) => ({
-      ...item,
+  function buildInvoice(number = invoiceNumber) {
+    const normalizedItems = items.map(({ _rowId, ...item }, index) => ({
+      ...item, lineId: _rowId,
       number: String(item.number || '').trim(),
       name: String(item.name || '').trim(),
-      hsnSac: String(item.hsnSac || '').trim(),
       qty: Number(item.qty),
       price: Number(item.price),
-      discount: Number(item.discount || 0),
-      gst: Number(item.gst),
+      discount: (Math.round(Number(item.discount || 0) * 100) + (allocation?.[index] || 0)) / 100,
     }));
 
-    const invoiceData = {
-      id: invoiceNumber,
-      customerId: selectedCustomer.id,
-      customerName: selectedCustomer.name,
+    return {
+      id: number,
+      customerId: selectedCustomer?.id || '',
+      customerName: selectedCustomer?.name || '',
       date,
       status,
       method: status === 'Paid' ? method : '',
@@ -693,77 +858,308 @@ export function NewInvoice({ go, view }) {
         bankUpiId: String(settings?.bankUpiId || '').trim(),
       },
       customerSnapshot: {
-        customerName: selectedCustomer.name || '',
-        customerCompany: selectedCustomer.company || '',
-        customerAddress: selectedCustomer.address || '',
-        customerCity: selectedCustomer.city || '',
-        customerState: selectedCustomer.state || 'Kerala',
-        customerPin: selectedCustomer.pin || '',
-        customerPhone: selectedCustomer.phone || '',
-        customerEmail: selectedCustomer.email || '',
-        customerGstin: selectedCustomer.gstin || '',
+        customerName: selectedCustomer?.name || '',
+        customerCompany: selectedCustomer?.company || '',
+        customerAddress: selectedCustomer?.address || '',
+        customerCity: selectedCustomer?.city || '',
+        customerState: selectedCustomer?.state || 'Kerala',
+        customerPin: selectedCustomer?.pin || '',
+        customerPhone: selectedCustomer?.phone || '',
+        customerEmail: selectedCustomer?.email || '',
       },
       billMetadata: {
-        placeOfSupply: placeOfSupply.trim(),
-        supplyType,
-        terms: 'Due on Receipt',
+        ...(settings?.company != null ? { sellerName: settings.company } : {}),
+        ...(settings?.subtitle != null ? { sellerSubtitle: settings.subtitle } : {}),
+        ...(settings?.address != null ? { sellerAddress: settings.address } : {}),
+        ...(settings?.phone != null ? { sellerPhone: settings.phone } : {}),
+        ...(settings?.email != null ? { sellerEmail: settings.email } : {}),
+        terms: terms.trim() || 'Due on Receipt',
+        ...(dueDate ? { dueDate } : {}),
         roundToRupee: false,
         adjustment: 0,
       },
     };
+  }
 
-    setSaving(true);
+  async function writeDraft(value, automatic = false) {
+    if (draftInFlight.current || saveInFlight.current || draftRevision.current === null) return false;
+    draftInFlight.current = true;
+    setDraftSaving(true);
     try {
-      try {
-        sessionStorage.setItem('cam-crew-latest-invoice', JSON.stringify(invoiceData));
-      } catch (error) {
-        console.warn('Unable to cache the invoice preview.', error);
-      }
-      update('invoices', (previous) => [invoiceData, ...previous]);
-      window.location.assign(`/bill?invoice=${encodeURIComponent(invoiceNumber)}`);
+      const response = await fetch(draftResource, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: draftRevision.current, draft: value === null ? null : JSON.parse(value) }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Draft could not be saved.');
+      draftRevision.current = result.revision;
+      setDraftBaseline(value);
+      if (!serviceRequestId) try { localStorage.removeItem(draftKey); } catch {}
+      setActionMessage(value === null ? 'Draft discarded.' : 'Draft saved.');
+      return true;
     } catch (error) {
-      console.error('Could not save the invoice.', error);
-      alert('Unable to save this invoice. Please try again.');
+      if (automatic) setAutoSave(false);
+      setActionMessage(`${automatic ? 'Auto-save failed. ' : ''}${error.message}`);
+      return false;
+    } finally {
+      draftInFlight.current = false;
+      setDraftSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!autoSave || !dirty || saving || draftSaving || finalizedInvoice) return;
+    const timer = window.setTimeout(() => void writeDraft(editableInvoice, true), 1800);
+    return () => window.clearTimeout(timer);
+  }, [autoSave, dirty, editableInvoice, saving, draftSaving, finalizedInvoice]);
+
+  function resetInvoice() {
+    attemptedInvoiceId.current = null;
+    setFinalizedInvoice(null);
+    setCustomerId('');
+    setDate(defaultDate);
+    setTerms('Due on Receipt');
+    setDueDate('');
+    setStatus('Pending');
+    setMethod('UPI');
+    setItems([]);
+    setRemovedItem(null);
+    replacementId.current = null;
+    setOverallDiscount('');
+    setOverallMode('amount');
+    setNotes('');
+    setProductQuery('');
+    setShowOptions(false);
+    setStockMessage('');
+    setDiscountNotice('');
+    setActionMessage('');
+    setPreviewInvoice(null);
+    setDraftBaseline(null);
+    setValidationError('');
+    setSplitPreview(false);
+  }
+
+  function leaveInvoice() {
+    cancelDialog.current?.close();
+    if (canViewInvoices) go('invoices', { discard: true });
+    else resetInvoice();
+  }
+
+  function cancelInvoice() {
+    closeProductSearch();
+    if (dirty) cancelDialog.current?.showModal();
+    else leaveInvoice();
+  }
+
+  async function saveInvoice(andPrint) {
+    if (saveInFlight.current || draftInFlight.current || finalizedInvoice) return;
+    closeProductSearch();
+    const invoiceData = prepareInvoice(attemptedInvoiceId.current || invoiceNumber);
+    if (!invoiceData) return;
+    attemptedInvoiceId.current = invoiceData.id;
+    saveInFlight.current = true;
+    setSaving(true);
+    setActionMessage('');
+    try {
+      const saved = await update('invoices', (previous) => {
+        if (previous.some((invoice) => invoice.id === invoiceData.id)) throw new Error('An invoice with this number already exists.');
+        return [invoiceData, ...previous];
+      }, { returnSaved: true, draftRevision: draftRevision.current ?? undefined, serviceRequestId });
+      if (!saved?.id) throw new Error('Saving could not be confirmed. Check the invoice list before retrying.');
+      try {
+        if (!serviceRequestId) localStorage.removeItem(draftKey);
+      } catch {
+        // The invoice is already saved.
+      }
+      setPreviewInvoice(null);
+      setFinalizedInvoice(saved);
+      if (draftRevision.current !== null) draftRevision.current += 1;
+      window.scrollTo({ top: 0 });
+      if (andPrint) setPrintJob({ invoice: saved });
+    } catch (error) {
+      setActionMessage(error.message);
+      const change = error.rateChange;
+      if (change && window.confirm(change.name + ': ' + currency(change.previous) + ' to ' + currency(change.current) + '. Apply the updated price for review?')) {
+        setItems(previous => previous.map(item => item._rowId === change.lineId ? { ...item, price: change.current } : item));
+        setPreviewInvoice(null);
+        setActionMessage('Updated price applied. Review the invoice before saving again.');
+      }
+    } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   }
 
+  if (!draftReady) return <p role="status" className="panel p-5">Loading invoice workspace…</p>;
+  if (serviceError) return <div className="panel space-y-3 p-5">
+    <p role="alert">{serviceError}</p>
+    <Button onClick={() => onViewService?.(serviceRequestId)}>Back to Service Request</Button>
+  </div>;
+  const linkedServicePanel = linkedService && <section className="panel no-print mb-4 flex flex-wrap items-center justify-between gap-3 p-4">
+    <div><h2 className="font-bold text-slate-900">Linked Service Request</h2>
+      <p className="text-sm text-slate-700">{linkedService.reference || linkedService.id} · {linkedService.name} · {linkedService.serviceType} · {linkedService.status.replaceAll('_', ' ')}</p>
+      <p className="text-xs text-slate-500">Service &amp; Repair</p></div>
+    <Button kind="outline" onClick={() => onViewService?.(linkedService.id)}>View Service Request</Button>
+  </section>;
+  const working = saving || draftSaving || Boolean(printJob);
+  const actionBar = <div className="no-print sticky bottom-0 z-30 mt-5 space-y-2 rounded-xl border border-slate-200 bg-white p-3 pb-[max(.75rem,env(safe-area-inset-bottom))] shadow-lg sm:p-4">
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Invoice actions">
+      <Button kind="outline" className="!border-red-300 !text-red-700" onClick={cancelInvoice} disabled={working}>Cancel</Button>
+      <Button kind="outline" onClick={() => void writeDraft(editableInvoice)} disabled={working || draftRevision.current === null}>Save Draft</Button>
+      <Button kind="outline" onClick={() => {
+        setPreviewInvoice(buildInvoice());
+        window.scrollTo({ top: 0 });
+      }} disabled={working}><Eye size={16} />Preview Bill</Button>
+      <Button kind="outline" onClick={() => setPrintJob({ invoice: buildInvoice(), draft: true })} disabled={working}><Printer size={16} />Print</Button>
+      <Button kind="outline" title="Choose Save as PDF in the browser dialog" onClick={() => setPrintJob({ invoice: buildInvoice(), draft: true })} disabled={working}><Download size={16} />Download PDF</Button>
+      <Button onClick={() => saveInvoice(false)} disabled={working}><Save size={16} />Save Invoice</Button>
+      <Button onClick={() => saveInvoice(true)} disabled={working}><Printer size={16} />Save &amp; Print</Button>
+      <strong className="ml-auto self-center whitespace-nowrap text-sm text-slate-800">{currency(grandTotal)}</strong>
+    </div>
+    {validationError && <p role="alert" className="text-sm font-semibold text-red-700">{validationError}</p>}
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-700">
+      <label className="inline-flex items-center gap-2">
+        <input type="checkbox" checked={autoSave} onChange={(event) => setAutoSave(event.target.checked)} disabled={draftRevision.current === null} />Auto-save draft
+      </label>
+      {draftBaseline && <Button kind="outline" className="!py-1 !text-xs" disabled={working} onClick={async () => {
+        if (window.confirm('Discard the saved draft?') && await writeDraft(null)) resetInvoice();
+      }}>Discard Draft</Button>}
+      {(saving || draftSaving || actionMessage || dirty) && <p role="status">{saving ? 'Saving invoice…' : draftSaving ? 'Saving draft…' : dirty && !actionMessage ? 'Unsaved changes' : actionMessage}</p>}
+    </div>
+  </div>;
+  const discardDialog = <dialog ref={cancelDialog} aria-labelledby="cancel-invoice-title" aria-describedby="cancel-invoice-message"
+      className="no-print m-auto w-[calc(100%_-_2rem)] max-w-md rounded-xl border border-slate-200 bg-white p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/50">
+    <h2 id="cancel-invoice-title" className="text-lg font-bold">Cancel New Invoice?</h2>
+    <p id="cancel-invoice-message" className="my-4 text-sm">You have unsaved changes. If you cancel now, your unsaved invoice details will be discarded.</p>
+    <div className="flex flex-wrap justify-end gap-2">
+      <Button kind="outline" autoFocus onClick={() => cancelDialog.current?.close()}>Continue Editing</Button>
+      <Button onClick={leaveInvoice}>Discard &amp; Exit</Button>
+    </div>
+  </dialog>;
+  const printDocument = printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />;
+  const displayedInvoice = finalizedInvoice || previewInvoice;
+  const whatsApp = finalizedInvoice && invoiceWhatsAppLink(finalizedInvoice, currency);
+  function workspaceKeys(event) {
+    if (event.defaultPrevented || event.repeat || working || finalizedInvoice) return;
+    const key = event.key.toLowerCase();
+    const command = event.ctrlKey || event.metaKey;
+    if (command && key === 's') {
+      event.preventDefault();
+      void writeDraft(editableInvoice);
+    } else if (command && key === 'p') {
+      event.preventDefault();
+      setPrintJob({ invoice: buildInvoice(), draft: true });
+    } else if (key === 'escape' && previewInvoice && !cancelDialog.current?.open) {
+      setPreviewInvoice(null);
+    } else if (!previewInvoice && ['f2', 'f3', 'f4', 'f6', 'f8'].includes(key)) {
+      event.preventDefault();
+      if (key === 'f2') editor.current?.querySelector('[aria-label="Search and select customer"]')?.focus();
+      if (key === 'f3') productInput.current?.focus();
+      if (key === 'f4') addItem();
+      if (key === 'f6') editor.current?.querySelector('[aria-label="Payment Status"]')?.focus();
+      if (key === 'f8') { closeProductSearch(); setPreviewInvoice(buildInvoice()); window.scrollTo({ top: 0 }); }
+    }
+  }
+
+  if (displayedInvoice) return <>
+    <section aria-label={finalizedInvoice ? "Saved invoice" : "Bill preview"} className={printJob ? "no-print" : undefined} onKeyDown={workspaceKeys}>
+      {linkedServicePanel}
+      <div className="no-print">
+        <Top title={finalizedInvoice ? "Invoice Saved" : "Bill Preview"} subtitle={displayedInvoice.id}
+          action={!finalizedInvoice && <Button kind="outline" onClick={() => setPreviewInvoice(null)} disabled={working}><ArrowLeft size={16} />Back to Editing</Button>} />
+      </div>
+      {!finalizedInvoice && <div className="no-print mb-3 flex flex-wrap items-center gap-2" role="group" aria-label="Preview zoom">
+        <Button kind="outline" onClick={() => setZoom((value) => Math.max(40, value - 10))}>Zoom Out</Button>
+        <output aria-label="Zoom level">{zoom}%</output>
+        <Button kind="outline" onClick={() => setZoom((value) => Math.min(150, value + 10))}>Zoom In</Button>
+        <Button kind="outline" onClick={() => setZoom(Math.round(Math.min(1.5, (previewPane.current.clientWidth - 24) / 794) * 100))}>Fit to Width</Button>
+        <Button kind="outline" onClick={() => setZoom(Math.round(Math.min((innerHeight - 100) / 1123, (previewPane.current.clientWidth - 24) / 794) * 100))}>Fit to Page</Button>
+      </div>}
+      <div ref={previewPane} className="billing-preview-pane overflow-x-auto">
+        <div className="billing-preview-scale" style={{ '--billing-preview-zoom': finalizedInvoice ? 1 : zoom / 100 }}>
+          <BillClient invoice={displayedInvoice} settings={settings} customers={customers} canEdit={false} draft={!finalizedInvoice} />
+        </div>
+      </div>
+      {finalizedInvoice ? <div className="no-print mt-5 flex flex-wrap gap-2">
+        <Button kind="outline" onClick={() => setPrintJob({ invoice: finalizedInvoice })} disabled={working}><Printer size={16} />Print / Save PDF</Button>
+        <Button onClick={resetInvoice} disabled={working}>New Invoice</Button>
+        {canViewInvoices && <Button kind="outline" onClick={() => go('invoices')} disabled={working}>All Invoices</Button>}
+      </div> : actionBar}
+    </section>
+    {printDocument}
+    {discardDialog}
+    {finalizedInvoice && <dialog ref={successDialog} aria-labelledby="invoice-success-title"
+      className="no-print m-auto w-[calc(100%_-_2rem)] max-w-lg rounded-xl border border-slate-200 bg-white p-6 text-slate-900 shadow-xl backdrop:bg-slate-950/50">
+      <Check className="mb-2 text-green-700" size={26} />
+      <h2 id="invoice-success-title" className="text-lg font-bold">Invoice Saved Successfully</h2>
+      <p className="mt-1 text-sm">{finalizedInvoice.id} · {finalizedInvoice.customerName}</p>
+      <dl className="my-4 grid grid-cols-2 gap-2 text-sm">
+        <dt>Invoice total</dt><dd>{currency(finalizedInvoice.total)}</dd>
+        <dt>Amount received</dt><dd>{currency(finalizedInvoice.status === 'Paid' ? finalizedInvoice.total : 0)}</dd>
+        <dt>Balance due</dt><dd>{currency(finalizedInvoice.status === 'Paid' ? 0 : finalizedInvoice.total)}</dd>
+        <dt>Payment status</dt><dd>{finalizedInvoice.status}</dd>
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        <Button kind="outline" onClick={() => { successDialog.current.close(); setPrintJob({ invoice: finalizedInvoice }); }}>Print Invoice</Button>
+        <Button kind="outline" title="Choose Save as PDF in the browser dialog" onClick={() => { successDialog.current.close(); setPrintJob({ invoice: finalizedInvoice }); }}>Download PDF</Button>
+        {whatsApp && <a className="btn btn-outline" href={whatsApp} target="_blank" rel="noopener noreferrer">Share via WhatsApp</a>}
+        <Button kind="outline" onClick={() => successDialog.current.close()}>View Invoice</Button>
+        {!serviceRequestId && <Button onClick={resetInvoice}>Create Another Invoice</Button>}
+        {canViewInvoices && <Button kind="outline" onClick={() => go('invoices')}>Back to Invoices</Button>}
+      </div>
+    </dialog>}
+  </>;
+
   return (
     <>
+    <div ref={editor} className={printJob ? "no-print" : undefined} onKeyDown={workspaceKeys}>
+      {linkedServicePanel}
       <Top
         title="Create New Invoice"
-        subtitle="Select products at their sale prices, with editable rates, item discounts and automatic GST."
-        action={
+        subtitle="Select products at their sale prices, with editable rates and discounts."
+        action={<div className="flex flex-wrap gap-2">
+          <Button kind="outline" className="hidden xl:inline-flex" onClick={() => setSplitPreview((value) => !value)}
+            aria-pressed={splitPreview}>{splitPreview ? 'Edit Mode' : 'Split View'}</Button>
+          {canViewInvoices && (
           <Button kind="outline" onClick={() => go('invoices')}>
             <ArrowLeft size={16} /> All Invoices
           </Button>
-        }
+          )}
+          <details className="relative text-sm">
+            <summary className="btn btn-outline cursor-pointer">Keyboard shortcuts</summary>
+            <p className="absolute right-0 z-40 mt-2 w-64 rounded-lg border bg-white p-3 shadow">
+              F2 customer · F3 product · F4 add item · F6 payment · F8 preview · Ctrl/⌘+S draft · Ctrl/⌘+P print
+            </p>
+          </details>
+        </div>}
       />
 
-      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.8fr)_minmax(290px,0.8fr)] gap-5 items-start">
+      <div className={`grid grid-cols-1 gap-5 items-start ${splitPreview ? 'xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]' : 'xl:grid-cols-[minmax(0,1.8fr)_minmax(290px,0.8fr)]'}`}>
         <div className="space-y-5 min-w-0">
-          {/* Invoice and customer details */}
-          <section className="panel relative z-20 overflow-visible">
-            <div className="flex items-center justify-between gap-3 border-b border-[#e8ede8] px-5 sm:px-6 py-4 bg-[#fbfdfb]">
-              <div className="flex items-center gap-3">
-                <span className="flex items-center justify-center w-9 h-9 rounded-lg bg-[#e9f5ed] text-[#08633c]">
-                  <FileText size={18} />
-                </span>
-                <div>
-                  <h2 className="card-heading">Invoice Information</h2>
-                  <p className="text-xs muted mt-1">Customer, issue date and tax type</p>
-                </div>
-              </div>
-              <span className="rounded-md border border-[#d8e9da] bg-white px-3 py-2 text-xs font-bold text-[#075a37]">
-                {invoiceNumber}
-              </span>
+          <section className="panel p-5 sm:p-6">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-[#0C1C33]">Invoice Details</h2>
+              <span className="rounded-lg bg-blue-50 px-3 py-2 text-xs font-bold text-blue-800">{invoiceNumber}</span>
             </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field title="Invoice Date *">
+                <input className="field" aria-label="Invoice Date" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+              </Field>
+              <Field title="Payment Terms">
+                <input className="field" aria-label="Payment Terms" value={terms} maxLength={80} onChange={(event) => setTerms(event.target.value)} />
+              </Field>
+              <Field title="Due Date">
+                <input className="field" aria-label="Due Date" type="date" min={date} value={dueDate} onChange={(event) => setDueDate(event.target.value)} />
+              </Field>
+            </div>
+          </section>
 
-            <div className="p-5 sm:p-6 space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <section className="panel relative z-20 overflow-visible p-5 sm:p-6">
+            <h2 className="mb-4 text-base font-bold text-[#0C1C33]">Customer Details</h2>
+            <div className="space-y-4">
                 <Field title="Customer *">
                   <div className="flex flex-wrap items-start gap-2">
-                    <div className="min-w-[170px] flex-1">
+                    <div className="min-w-0 basis-48 flex-1">
                       <SearchableCustomerSelect
                         customers={customers}
                         selectedCustomer={selectedCustomer}
@@ -780,43 +1176,6 @@ export function NewInvoice({ go, view }) {
                     </button>
                   </div>
                 </Field>
-                <Field title="Invoice Date *">
-                  <input className="field" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
-                </Field>
-                <Field title="Place of Supply *">
-                  <input
-                    className="field"
-                    value={placeOfSupply}
-                    onChange={(event) => setPlaceOfSupply(event.target.value)}
-                    placeholder="e.g. Kerala"
-                  />
-                </Field>
-                <Field title="GST Type">
-                  <select className="field" value={supplyType} onChange={(event) => setSupplyType(event.target.value)}>
-                    <option value="intra">Within State (CGST + SGST)</option>
-                    <option value="inter">Interstate (IGST)</option>
-                  </select>
-                </Field>
-                <Field title="Payment Status">
-                  <select className="field" value={status} onChange={(event) => setStatus(event.target.value)}>
-                    <option value="Pending">Pending</option>
-                    <option value="Paid">Paid</option>
-                  </select>
-                </Field>
-                <Field title="Payment Method">
-                  <select
-                    className="field"
-                    disabled={status !== 'Paid'}
-                    value={method}
-                    onChange={(event) => setMethod(event.target.value)}
-                  >
-                    {['UPI', 'Cash', 'Bank Transfer', 'Others'].map((value) => (
-                      <option key={value} value={value}>{value}</option>
-                    ))}
-                  </select>
-                </Field>
-              </div>
-
               {selectedCustomer ? (
                 <div className="rounded-xl border border-[#dce9df] bg-[#f8fbf8] p-4">
                   <div className="flex items-center gap-2 text-[11px] uppercase tracking-wide font-bold text-[#6d8371] mb-2">
@@ -836,7 +1195,7 @@ export function NewInvoice({ go, view }) {
             </div>
           </section>
 
-          {/* Search and editable seven-column GST table */}
+          {/* Search and editable invoice items table */}
           <section className="panel overflow-visible">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e8ede8] px-5 sm:px-6 py-4 bg-[#fbfdfb]">
               <div className="flex items-center gap-3">
@@ -844,190 +1203,166 @@ export function NewInvoice({ go, view }) {
                   <Package size={18} />
                 </span>
                 <div>
-                  <h2 className="card-heading">Products &amp; Services</h2>
-                  <p className="text-xs muted mt-1">HSN/SAC, discounts and GST per item</p>
+                  <h2 className="text-base font-bold text-[#0C1C33]">Invoice Items</h2>
+                  <p className="text-xs muted mt-1">Add products, materials and services to your invoice.</p>
                 </div>
               </div>
-              <span className="text-xs font-semibold text-[#587262]">{items.length} line item{items.length !== 1 ? 's' : ''}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-[#587262]">{items.length} line item{items.length !== 1 ? 's' : ''}</span>
+                <Button kind="light" onClick={addItem}>Add Item</Button>
+                {canQuickAdd && <Button kind="outline" onClick={() => setQuickProduct(true)}>Quick Add Product</Button>}
+              </div>
             </div>
 
             <div className="p-5 sm:p-6">
               <div className="flex flex-col sm:flex-row items-end gap-3">
-                <div className="relative w-full flex-1 min-w-0">
-                  <label className="label">Search by Product Number, Name or HSN/SAC</label>
-                  <Search size={18} className="absolute top-[35px] left-3 text-[#758579]" />
+                <div ref={productDropdownRef} className={`relative w-full flex-1 min-w-0 ${showOptions ? 'z-30' : ''}`}>
+                  <label htmlFor={productSearchId} className="label">{replacementId.current ? 'Select a product or service for this row' : 'Search by product, category, SKU or barcode'}</label>
+                  <div className="relative">
+                  <Search size={18} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#758579]" />
                   <input
+                    id={productSearchId}
+                    ref={productInput}
                     type="text"
-                    className="field !pl-10"
+                    autoComplete="off"
+                    role="combobox"
+                    className="field !pl-10 !pr-11"
+                    aria-label="Search by product number or name"
+                    aria-autocomplete="list"
+                    aria-expanded={showOptions}
+                    aria-activedescendant={activeProduct ? optionId(activeProduct) : undefined}
                     value={productQuery}
                     onChange={(event) => {
                       setProductQuery(event.target.value);
+                      setProductIndex(-1);
                       setShowOptions(true);
                     }}
                     onFocus={() => setShowOptions(true)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') setShowOptions(false);
-                    }}
-                    placeholder="Search CCTV-001, Camera, or 85258900"
+                    onClick={() => setShowOptions(true)}
+                    onKeyDown={productSearchKey}
+                    placeholder="Name, SKU, model, HSN/SAC or scan a barcode"
+                    aria-controls={showOptions ? productListId : undefined}
                   />
+                  <button type="button"
+                    className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-slate-600 hover:text-blue-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600"
+                    aria-label={showOptions ? 'Close product results' : 'Open product results'}
+                    aria-expanded={showOptions}
+                    aria-controls={showOptions ? productListId : undefined}
+                    onClick={() => {
+                      if (showOptions) closeProductSearch();
+                      else {
+                        productInput.current?.focus();
+                        setShowOptions(true);
+                      }
+                    }}>
+                    {showOptions ? <ChevronUp size={18} aria-hidden="true" /> : <ChevronDown size={18} aria-hidden="true" />}
+                  </button>
+                  </div>
                   {showOptions && (
-                    <div className="absolute top-full left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-[#dce9df] bg-white shadow-xl">
-                      {filteredProducts.map((product) => {
+                    <div id={productListId} ref={productListRef} role="listbox" aria-label="Product results" className="absolute top-full left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-[#dce9df] bg-white shadow-xl">
+                      {filteredProducts.map((product, resultIndex) => {
                         const stockWarning = productStockWarning(product);
                         return (
                         <button
                           key={product.id}
+                          id={optionId(product)}
                           type="button"
-                          className={`flex w-full items-center justify-between gap-3 border-b px-4 py-3 text-left last:border-0 ${stockWarning ? "border-red-200 bg-red-50 hover:bg-red-100" : "border-[#edf2ee] hover:bg-[#f2f9f4]"}`}
+                          tabIndex={-1}
+                          role="option"
+                          aria-selected={resultIndex === activeProductIndex}
+                          className={`flex w-full items-center justify-between gap-3 border-b px-4 py-3 text-left last:border-0 ${resultIndex === activeProductIndex ? "ring-2 ring-inset ring-blue-500" : ""} ${stockWarning ? "border-red-200 bg-red-50 hover:bg-red-100" : resultIndex === activeProductIndex ? "border-[#edf2ee] bg-blue-50" : "border-[#edf2ee] hover:bg-[#f2f9f4]"}`}
                           title={stockWarning ? `${product.name}: ${stockWarning}` : undefined}
                           onClick={() => addProduct(product)}
                         >
                           <span className="min-w-0">
                             <span className={`block text-xs font-bold ${stockWarning ? "text-red-700" : "text-[#075c3b]"}`}>{product.number}</span>
                             <span className={`block text-sm ${stockWarning ? "font-bold text-red-700" : "text-[#273b2e]"}`}>{product.name}</span>
+                            <span className="block text-xs text-slate-500">{[product.category, product.model, storedHsn(product), unitLabel(product), product.stock !== '' && product.stock != null ? `${product.stock} available` : ''].filter(Boolean).join(' · ')}</span>
                             {stockWarning && <span className="mt-1 block text-[11px] font-extrabold text-red-700">{stockWarning}</span>}
-                            {product.hsnSac && <span className="block text-[11px] muted">HSN/SAC: {product.hsnSac}</span>}
                           </span>
                           <span className="shrink-0 text-right">
                             <span className="block text-sm font-bold text-[#174c94]">
-                              {currency(productInvoiceRate(product))}
+                              {productInvoiceRate(product) === null ? 'Price missing' : currency(productInvoiceRate(product)) + ' / ' + unitLabel(defaultSellingOption(product) || product)}
                             </span>
-                            {hasProductSalePrice(product) && (
-                              <span className="mt-1 block text-[11px] text-slate-500">
-                                Unit Rate: {currency(product.price)}
-                              </span>
-                            )}
+                            <span className="block text-xs text-slate-500">{inventoryStatus(product)}</span>
                           </span>
                         </button>
                       );})}
                       {!filteredProducts.length && (
-                        <div className="px-4 py-3 text-sm muted">No matching products found. Add products through the Products & Services catalogue first.</div>
+                        <div role="status" className="px-4 py-3 text-sm muted">No matching products found.</div>
                       )}
                     </div>
                   )}
                 </div>
               </div>
 
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button kind="outline" onClick={() => openItemSearch(null, true)}>Add Service</Button>
+                {quickProduct && canQuickAdd && <Products admin={admin} quickAdd={{ close: () => setQuickProduct(false), select: product => { setQuickProduct(false); addProduct(product); } }} />}
+              </div>
+              {removedItem && <p role="status" className="mt-3 text-sm">Item removed. <button type="button" className="text-blue-700 underline" disabled={items.length >= 100} onClick={() => {
+                setItems(previous => [...previous.slice(0, removedItem.index), removedItem.item, ...previous.slice(removedItem.index)]);
+                setRemovedItem(null);
+              }}>Undo</button></p>}
               {stockMessage && <p role="status" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">{stockMessage}</p>}
               {discountNotice && <p role="alert" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">{discountNotice}</p>}
               {items.length ? (
-                <div className="table-wrap mt-5 overflow-x-auto">
-                  <table className="data-table min-w-[880px]">
-                    <thead>
-                      <tr>
-                        <th>Sl#</th>
-                        <th>Description of Goods / Services</th>
-                        <th>HSN/SAC</th>
-                        <th>Quantity</th>
-                        <th>Rate</th>
-                        <th>Discount (₹)</th>
-                        <th>Amount (₹)</th>
-                      </tr>
-                    </thead>
+                <div className="invoice-items-layout mt-4">
+                  <table className="invoice-items-table" aria-label="Invoice items">
+                    <thead><tr>{["Sl.No", "Product / Description", "HSN/SAC", "Unit", "Qty", "Rate", "Amount", "Actions"].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
                     <tbody>
-                      {items.map((item, index) => {
-                        const amounts = rows[index];
-                        const product = products.find((entry) => String(entry.number).trim().toLowerCase() === String(item.number).trim().toLowerCase());
-                        const stockWarning = productStockWarning(product, item.qty);
-                        const maximumDiscount = maxAllowedLineDiscount(item, product);
-                        return (
-                          <tr key={item._rowId} className={stockWarning ? "bg-red-50" : undefined} title={stockWarning || undefined}>
-                            <td className="text-center align-top font-semibold">{index + 1}</td>
-                            <td className="align-top">
-                              <div className="min-w-[195px] space-y-2">
-                                {stockWarning && <p role="status" className="mb-2 rounded-md bg-red-100 px-2 py-1 text-[11px] font-extrabold text-red-700">{stockWarning}</p>}
-                                <input
-                                  className={`field !p-2 !text-xs ${stockWarning ? "!border-red-300 !text-red-700" : ""}`}
-                                  value={item.number}
-                                  readOnly
-                                  title="Product number is selected from the catalogue"
-                                  aria-label="Product number"
-                                />
-                                <textarea
-                                  className="field !p-2 !text-xs"
-                                  rows={2}
-                                  value={item.name}
-                                  readOnly
-                                  title="Product name is selected from the catalogue"
-                                  aria-label="Item description"
-                                />
-                                <div className="flex items-center justify-between gap-2">
-                                  <label className="flex items-center gap-2 text-[11px] muted">
-                                    GST %
-                                    <input
-                                      type="number"
-                                      className="field !w-20 !p-1.5 !text-xs"
-                                      min="0"
-                                      max="100"
-                                      step="0.01"
-                                      value={item.gst}
-                                      onChange={(event) => changeItem(item._rowId, 'gst', event.target.value)}
-                                      aria-label="GST percent"
-                                    />
-                                  </label>
-                                  <button
-                                    type="button"
-                                    className="inline-flex items-center gap-1 text-[11px] text-red-600 hover:text-red-800"
-                                    onClick={() => removeItem(item._rowId)}
-                                  >
-                                    <Trash2 size={13} /> Remove
-                                  </button>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="align-top">
-                              <input
-                                className="field !p-2 !text-xs !min-w-[85px]"
-                                value={item.hsnSac}
-                                readOnly
-                                title="HSN/SAC is selected from the catalogue"
-                                aria-label="HSN/SAC"
-                              />
-                            </td>
-                            <td className="align-top">
-                              <input
-                                className="field !p-2 !text-xs !min-w-[70px]"
-                                type="number"
-                                min="0.001"
-                                step="0.001"
-                                value={item.qty}
-                                onChange={(event) => changeItem(item._rowId, 'qty', event.target.value)}
-                                aria-label="Quantity"
-                              />
-                            </td>
-                            <td className="align-top">
-                              <input
-                                className="field !p-2 !text-xs !min-w-[95px]"
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                value={item.price}
-                                onChange={(event) => changeItem(item._rowId, 'price', event.target.value)}
-                                aria-label="Rate"
-                              />
-                            </td>
-                            <td className="align-top">
-                              <input
-                                className="field !p-2 !text-xs !min-w-[90px]"
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                max={maximumDiscount}
-                                value={item.discount}
-                                onChange={(event) => changeItem(item._rowId, 'discount', event.target.value)}
-                                aria-label="Line discount in rupees"
-                              />
-                              <span className="mt-1 block text-[10px] font-semibold text-amber-700">Max ₹{maximumDiscount.toFixed(2)}</span>
-                            </td>
-                            <td className="align-top text-right whitespace-nowrap">
-                              <strong className="text-[#095e3d]">{currency(amounts.taxable)}</strong>
-                              <span className="block mt-1 text-[11px] muted">GST: {currency(amounts.tax)}</span>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                    {items.map((item, index) => {
+                      const product = productById.get(item.productId);
+                      const options = sellingOptions(product);
+                      const warning = stockWarnings.get(item.productId);
+                      const balance = stockDetails.balances.get(item.productId);
+                      const maximumDiscount = maxAllowedLineDiscount(item, item.sellingUnitId && !product?.costRestricted ? null : product);
+                      const customStep = item.unit === "custom" && item.quantityPrecision != null ? 10 ** -item.quantityPrecision : null;
+                      let quantityError;
+                      let consumption;
+                      try {
+                        consumption = item.sellingUnitId && product
+                          ? baseQuantityMilli(item.qty, { ...item, factor: item.conversionFactor, precision: item.quantityPrecision }, unitSnapshot(product).unit)
+                          : quantityMilli(item.qty, item.unit);
+                      } catch (error) { quantityError = error.message; }
+                      return <tr key={item._rowId} data-item-id={item._rowId} className={warning ? "bg-red-50" : undefined}>
+                        <td data-label="Item">{index + 1}</td>
+                        <td data-label="Product / Description">
+                          <strong className="block break-words">{item.name || "Select a product or a service"}</strong>
+                          <p className="muted">{item.number}</p>
+                          <button type="button" className="py-1 text-blue-700 underline" onClick={() => openItemSearch(item._rowId)}>{item.productId ? "Change product" : "Select product"}</button>
+                          {balance && <p className="muted">{inventoryStatus(product)} · Available {balance.available / 1000} {unitLabel(product)} · Remaining {(balance.available - balance.requested) / 1000} {unitLabel(product)}
+                            {consumption != null && <span className="block">Uses {consumption / 1000} {unitLabel(product)} from stock</span>}</p>}
+                          {warning && <p role="status" className="font-semibold text-red-700">{warning}</p>}
+                        </td>
+                        <td data-label="HSN/SAC">{item.hsnSac || "—"}</td>
+                        <td data-label="Unit">{options.length > 1 || (options.length === 1 && options[0].id !== item.sellingUnitId) ?
+                          <select className="field" aria-label="Selling unit" value={options.some(option => option.id === item.sellingUnitId) ? item.sellingUnitId : ""} onChange={event => {
+                            const option = options.find(unit => unit.id === event.target.value);
+                            if (option) setItems(previous => previous.map(row => row._rowId === item._rowId ? { ...row, ...catalogueSaleFields(product, option), qty: 1, discount: 0 } : row));
+                          }}><option value="" disabled>Choose unit</option>{options.map(option => <option key={option.id} value={option.id}>{unitLabel(option)}</option>)}</select> : unitLabel(item)}</td>
+                        <td data-label="Qty">
+                          <input className="field" type="number" {...(customStep ? { min: customStep, step: customStep } : quantityAttributes(item.unit))} id={"quantity-" + item._rowId} value={item.qty}
+                            aria-label="Line quantity" aria-invalid={Boolean(quantityError)} onChange={event => changeItem(item._rowId, "qty", event.target.value)}
+                            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); const next = items[index + 1]; if (next) document.getElementById("quantity-" + next._rowId)?.focus(); else productInput.current?.focus(); } }} />
+                          {quantityError && <p className="text-red-700">{quantityError}</p>}
+                        </td>
+                        <td data-label="Rate" className="invoice-items-money">{item.price == null || item.price === "" ? <span className="text-red-700">{item.productId ? "Configure price in Products" : "—"}</span> : <span aria-label="Rate">{currency(item.price)}</span>}</td>
+                        <td data-label="Amount" className="invoice-items-money"><strong>{currency(rows[index].amount)}</strong>
+                          <label className="mt-1 block muted">Discount<input className="field" type="number" min="0" step="0.01" max={maximumDiscount} value={item.discount ?? 0} disabled={!item.productId}
+                            aria-label="Line discount in rupees" onChange={event => changeItem(item._rowId, "discount", event.target.value)} /></label>
+                        </td>
+                        <td data-label="Actions"><div className="flex flex-wrap gap-x-2">
+                          <button type="button" className="py-2 text-blue-700 disabled:opacity-40" disabled={!product} onClick={() => duplicateItem(item, product)}>Duplicate</button>
+                          <button type="button" className="py-2 text-red-700" onClick={() => removeItem(item._rowId)}>Remove</button>
+                          <button type="button" className="py-2 disabled:opacity-40" disabled={index === 0} onClick={() => moveItem(index, -1)}>Move up</button>
+                          <button type="button" className="py-2 disabled:opacity-40" disabled={index === items.length - 1} onClick={() => moveItem(index, 1)}>Move down</button>
+                        </div></td>
+                      </tr>;
+                    })}
                     </tbody>
                   </table>
+                  <Button className="mt-3" kind="outline" onClick={addItem}>Add Item</Button>
                 </div>
               ) : (
                 <div className="mt-5 rounded-xl border-2 border-dashed border-[#e0e9e1] bg-[#fbfdfb] px-5 py-10 text-center">
@@ -1040,6 +1375,27 @@ export function NewInvoice({ go, view }) {
           </section>
 
           <section className="panel p-5 sm:p-6">
+            <h2 className="mb-4 text-base font-bold text-[#0C1C33]">Notes and Payment Details</h2>
+            <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Field title="Payment Status">
+                  <select className="field" aria-label="Payment Status" value={status} onChange={(event) => setStatus(event.target.value)}>
+                    <option value="Pending">Pending</option>
+                    <option value="Paid">Paid</option>
+                  </select>
+                </Field>
+                <Field title="Payment Method">
+                  <select
+                    className="field"
+                    disabled={status !== 'Paid'}
+                    value={method}
+                    onChange={(event) => setMethod(event.target.value)}
+                  >
+                    {BILLING_PAYMENT_METHODS.map((value) => (
+                      <option key={value} value={value}>{value}</option>
+                    ))}
+                  </select>
+                </Field>
+            </div>
             <Field title="Invoice Notes (optional)">
               <textarea
                 className="field"
@@ -1053,10 +1409,14 @@ export function NewInvoice({ go, view }) {
         </div>
 
         {/* Sticky invoice summary */}
-        <aside className="panel overflow-hidden xl:sticky xl:top-24">
-          <div className="border-b border-[#e5ebe4] bg-[#f8fbf8] p-5">
-            <p className="text-[11px] font-bold uppercase tracking-wide text-[#698674]">Invoice Summary</p>
-            <h2 className="mt-1 text-lg font-extrabold text-[#06482e]">{invoiceNumber}</h2>
+        <div className="min-w-0 space-y-4">
+        {splitPreview && <section className="billing-split-preview hidden min-w-0 xl:block" aria-label="Live bill preview">
+          <BillClient invoice={buildInvoice()} settings={settings} customers={customers} canEdit={false} draft />
+        </section>}
+        <aside className="panel overflow-hidden">
+          <div className="border-b border-slate-200 bg-slate-50 p-5">
+            <h2 className="text-base font-bold text-[#0C1C33]">Invoice Summary</h2>
+            <p className="mt-1 text-xs font-semibold text-slate-500">{invoiceNumber}</p>
           </div>
           <div className="p-5 space-y-4">
             <div className="flex justify-between gap-3 text-sm">
@@ -1073,52 +1433,38 @@ export function NewInvoice({ go, view }) {
                 <strong>{currency(subtotal)}</strong>
               </div>
               <div className="flex justify-between gap-3 text-sm">
-                <span className="muted">Discount</span>
+                <span className="muted">Item discounts</span>
                 <strong className="text-[#a33a32]">− {currency(discount)}</strong>
               </div>
-              <div className="flex justify-between gap-3 text-sm">
-                <span className="muted">Taxable Value</span>
-                <strong>{currency(taxable)}</strong>
-              </div>
-              {supplyType === 'intra' ? (
-                <>
-                  <div className="flex justify-between gap-3 text-sm">
-                    <span className="muted">CGST</span>
-                    <strong>{currency(cgst)}</strong>
-                  </div>
-                  <div className="flex justify-between gap-3 text-sm">
-                    <span className="muted">SGST</span>
-                    <strong>{currency(sgst)}</strong>
-                  </div>
-                </>
-              ) : (
-                <div className="flex justify-between gap-3 text-sm">
-                  <span className="muted">IGST</span>
-                  <strong>{currency(gst)}</strong>
+              <div className="flex flex-wrap items-center gap-2">
+                <label htmlFor="overall-invoice-discount" className="text-sm">Overall discount</label>
+                <div className="flex w-full gap-2">
+                  <select aria-label="Overall discount type" className="field" value={overallMode} onChange={(event) => setOverallMode(event.target.value)}>
+                    <option value="amount">Amount (₹)</option><option value="percent">Percentage</option>
+                  </select>
+                  <input id="overall-invoice-discount" aria-label="Overall discount" aria-invalid={!allocation}
+                    className="field" type="number" min="0" step="0.01" value={overallDiscount} onChange={(event) => setOverallDiscount(event.target.value)} />
                 </div>
-              )}
+                {!allocation && <p className="text-xs text-red-700">Discount exceeds the available amount.</p>}
+              </div>
+              <div className="flex justify-between gap-3 text-sm">
+                <span className="muted">Paid Amount</span>
+                <strong>{currency(status === 'Paid' ? grandTotal : 0)}</strong>
+              </div>
+              <div className="flex justify-between gap-3 text-sm">
+                <span className="muted">Balance</span>
+                <strong>{currency(status === 'Paid' ? 0 : grandTotal)}</strong>
+              </div>
             </div>
-            <div className="rounded-xl bg-[#06482e] px-4 py-4 text-white">
-              <span className="block text-xs text-white/80">Grand Total (incl. GST)</span>
+            <div className="rounded-xl bg-[#0C1C33] px-4 py-4 text-white">
+              <span className="block text-xs text-white/80">Invoice Total</span>
               <strong className="mt-1 block text-2xl font-extrabold">{currency(grandTotal)}</strong>
             </div>
-            <Button onClick={saveInvoice} disabled={saving} block={true}>
-              <Save size={17} /> {saving ? 'Saving Invoice...' : 'Save & View Invoice'}
-            </Button>
-            <button
-              type="button"
-              className="btn btn-outline w-full"
-              onClick={() => go('invoices')}
-              disabled={saving}
-            >
-              <ArrowLeft size={16} /> Back to Invoices
-            </button>
-            <p className="text-[11px] leading-5 muted">
-              Invoices are stored in this browser. Saved invoices open in the classic A4 GST bill design.
-            </p>
           </div>
         </aside>
+        </div>
       </div>
+      {actionBar}
 
       {addCustomerOpen && (
         <Modal title="Add New Customer" onClose={() => setAddCustomerOpen(false)}>
@@ -1135,7 +1481,6 @@ export function NewInvoice({ go, view }) {
               ['city', 'City'],
               ['state', 'State'],
               ['pin', 'PIN Code'],
-              ['gstin', 'GSTIN (Optional)'],
             ].map(([key, title]) => (
               <div key={key} className={key === 'address' ? 'sm:col-span-2' : ''}>
                 <Field title={title}>
@@ -1145,11 +1490,10 @@ export function NewInvoice({ go, view }) {
                     autoFocus={key === 'name'}
                     type={key === 'email' ? 'email' : key === 'phone' ? 'tel' : 'text'}
                     inputMode={key === 'phone' || key === 'pin' ? 'numeric' : 'text'}
-                    maxLength={key === 'gstin' ? 15 : key === 'pin' ? 6 : 160}
+                    maxLength={key === 'pin' ? 6 : 160}
                     value={newCustomer[key] ?? ''}
                     onChange={(event) => {
-                      const value = key === 'gstin' ? event.target.value.toUpperCase() : event.target.value;
-                      setNewCustomer((previous) => ({ ...previous, [key]: value }));
+                      setNewCustomer((previous) => ({ ...previous, [key]: event.target.value }));
                       if (newCustomerError) setNewCustomerError('');
                     }}
                     placeholder={title.replace(' *', '')}
@@ -1173,14 +1517,24 @@ export function NewInvoice({ go, view }) {
           </form>
         </Modal>
       )}
+    </div>
+    {printDocument}
+    {discardDialog}
     </>
   );
 }
 
-export function Customers() {
+export function Customers({ admin, initialSearch = "" }) {
   const { customers, update } = useStore();
-  const [query, setQuery] = useState(''), [edit, setEdit] = useState(null), [form, setForm] = useState(blankCustomer), [open, setOpen] = useState(false);
-  const filtered = customers.filter(c => Object.values(c).join(' ').toLowerCase().includes(query.toLowerCase()));
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canCreate = isSuperAdmin || admin?.permissions?.customers?.create === true;
+  const canUpdate = isSuperAdmin || admin?.permissions?.customers?.update === true;
+  const canDelete = isSuperAdmin || admin?.permissions?.customers?.delete === true;
+  const [query, setQuery] = useState(initialSearch), [edit, setEdit] = useState(null), [form, setForm] = useState(blankCustomer), [open, setOpen] = useState(false);
+  const filtered = customers.filter((customer) =>
+    [customer.name, customer.company, customer.phone, customer.email, customer.address, customer.city, customer.state, customer.pin]
+      .join(' ').toLowerCase().includes(query.toLowerCase())
+  );
   function begin(c) {
     setEdit(c?.id || null);
     setForm(c ? { ...c } : blankCustomer);
@@ -1189,21 +1543,22 @@ export function Customers() {
   function save(e) {
     e.preventDefault();
     if (!form.name.trim()) return;
-    const entry = { ...form, id: edit || `C${Date.now()}` };
+    const { gstin: _legacyGstin, ...customerFields } = form;
+    const entry = { ...customerFields, id: edit || `C${Date.now()}` };
     update('customers', a => edit ? a.map(x => x.id === edit ? entry : x) : [...a, entry]);
     setOpen(false);
   }
   function remove(id) {
     if (confirm('Delete this customer?')) update('customers', a => a.filter(x => x.id !== id));
   }
-  return <><Top title="Customers" subtitle="Keep customer contact, address, PIN and GST details organized." action={<Button onClick={() => begin()}><Plus size={17} />Add Customer</Button>} />
+  return <><Top title="Customers" subtitle="Keep customer contact and address details organized." action={canCreate ? <Button onClick={() => begin()}><Plus size={17} />Add Customer</Button> : null} />
     <div className="panel p-4">
-      <div className="relative mb-4 max-w-lg"><Search size={17} className="absolute top-3 left-3 muted" /><input value={query} onChange={e => setQuery(e.target.value)} className="field !pl-10" placeholder="Search customers by name, phone or GSTIN" />
+      <div className="relative mb-4 max-w-lg"><Search size={17} className="absolute top-3 left-3 muted" /><input value={query} onChange={e => setQuery(e.target.value)} className="field !pl-10" placeholder="Search customers by name or phone" />
       </div>
       <div className="table-wrap">
         <table className="data-table">
           <thead>
-            <tr>{['Customer', 'Phone', 'Address', 'PIN', 'GSTIN', 'Actions'].map(x => <th key={x}>{x}</th>)}
+            <tr>{['Customer', 'Phone', 'Address', 'PIN', 'Actions'].map(x => <th key={x}>{x}</th>)}
             </tr>
           </thead>
           <tbody>{filtered.map(c =>
@@ -1216,11 +1571,10 @@ export function Customers() {
               <td>{c.phone || '—'}</td>
               <td>{c.address || '—'}</td>
               <td>{c.pin || '—'}</td>
-              <td>{c.gstin || '—'}</td>
               <td>
                 <div className="flex gap-2">
-                  <button className="btn btn-outline !p-2" onClick={() => begin(c)}><Edit2 size={15} /></button>
-                  <button className="btn btn-danger !p-2" onClick={() => remove(c.id)}><Trash2 size={15} /></button>
+                  {canUpdate && <button className="btn btn-outline !p-2" onClick={() => begin(c)}><Edit2 size={15} /></button>}
+                  {canDelete && <button className="btn btn-danger !p-2" onClick={() => remove(c.id)}><Trash2 size={15} /></button>}
                 </div>
               </td>
             </tr>
@@ -1231,7 +1585,7 @@ export function Customers() {
       {!filtered.length && <Empty text="No customers match your search." />}
     </div>
     {open && <Modal title={edit ? 'Edit Customer' : 'Add Customer'} onClose={() => setOpen(false)}>
-      <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">{[['name', 'Customer Name *'], ['company', 'Company'], ['city', 'City'], ['state', 'State'], ['phone', 'Phone Number'], ['email', 'Email Address'], ['pin', 'PIN Code'], ['gstin', 'GSTIN'], ['address', 'Address']].map(([k, label]) =>
+      <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">{[['name', 'Customer Name *'], ['company', 'Company'], ['city', 'City'], ['state', 'State'], ['phone', 'Phone Number'], ['email', 'Email Address'], ['pin', 'PIN Code'], ['address', 'Address']].map(([k, label]) =>
         <div key={k} className={k === 'address' ? 'sm:col-span-2' : ''}>
           <Field title={label}><input required={k === 'name'} className="field" value={form[k] || ''} onChange={e => setForm(a => ({ ...a, [k]: e.target.value }))} /></Field>
         </div>
@@ -1242,29 +1596,45 @@ export function Customers() {
       </form>
     </Modal>}</>;
 }
-export function Products() {
-  const { products, update } = useStore();
-  const [query, setQuery] = useState('');
+export function Products({ admin, initialSearch = "", quickAdd }) {
+  const { products, update, refresh } = useStore();
+  const [categories, setCategories] = useState([]);
+  const [stockFilter, setStockFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canCreate = isSuperAdmin || admin?.permissions?.products?.create === true;
+  const canUpdate = isSuperAdmin || admin?.permissions?.products?.update === true;
+  const canDelete = isSuperAdmin || admin?.permissions?.products?.delete === true;
+  const [query, setQuery] = useState(initialSearch);
   const [edit, setEdit] = useState(null);
   const [form, setForm] = useState({ ...blankProduct });
-  const [open, setOpen] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const productSavePending = useRef(false);
+  const [stockAtOpen, setStockAtOpen] = useState(null);
+  const [open, setOpen] = useState(Boolean(quickAdd) && canCreate);
 
   const filtered = products.filter((product) =>
-    Object.values(product).join(' ').toLowerCase().includes(query.toLowerCase())
+    (!stockFilter || inventoryStatus(product) === stockFilter) && (!typeFilter || (isServiceProduct(product) ? "service" : "product") === typeFilter) && [product.number, product.name, product.category, product.unit, ...sellingOptions(product).map(unit => unitLabel(unit)), product.sku, product.barcode, product.brand, product.model, storedHsn(product)]
+      .join(' ').toLowerCase().includes(query.toLowerCase())
   );
 
   function begin(product) {
     setEdit(product?.id || null);
+    setStockAtOpen(product?.stock ?? null);
     setForm(
       product
-        ? { ...blankProduct, ...product, salePrice: product.salePrice ?? '' }
+        ? { ...blankProduct, ...product, salePrice: product.salePrice ?? '', stock: product.stock ?? '',
+          hsnSac: storedHsn(product), ...unitSnapshot(product) }
         : { ...blankProduct }
     );
     setOpen(true);
   }
 
-  function save(event) {
+  async function save(event) {
     event.preventDefault();
+    if (edit && (products.find((product) => product.id === edit)?.stock ?? null) !== stockAtOpen) {
+      return alert('Stock changed while this product was open. Reopen it before saving.');
+    }
 
     const number = String(form.number ?? '').trim();
     const name = String(form.name ?? '').trim();
@@ -1272,6 +1642,7 @@ export function Products() {
       return alert('Product number and product name are required.');
     }
 
+    if (productSavePending.current) return;
     const same = products.some(
       (product) =>
         String(product.number ?? '').trim().toLowerCase() === number.toLowerCase() &&
@@ -1287,8 +1658,15 @@ export function Products() {
     }
     const hasSalePrice = form.salePrice !== '' && form.salePrice !== null && form.salePrice !== undefined;
     const salePrice = hasSalePrice ? Number(form.salePrice) : null;
-    const gst = Number(form.gst || 0);
-    const stock = Number(form.stock || 0);
+    const stock = form.stock === "" ? null : Number(form.stock);
+    try {
+      validateHsn(form.hsnSac);
+      validateUnit(form);
+      paise(price);
+      if (hasSalePrice) paise(salePrice);
+      if (purchasePrice !== null) paise(purchasePrice);
+      if (stock !== null) quantityMilli(stock, form.unit, true);
+    } catch (error) { return alert(error.message); }
 
     if (!Number.isFinite(price) || price < 0) {
       return alert('Unit Rate must be a valid, non-negative amount.');
@@ -1296,31 +1674,40 @@ export function Products() {
     if (hasSalePrice && (!Number.isFinite(salePrice) || salePrice < 0)) {
       return alert('Sale Price must be a valid, non-negative amount.');
     }
-    if (!Number.isFinite(gst) || gst < 0 || gst > 100) {
-      return alert('GST Rate must be between 0 and 100.');
-    }
-    if (!Number.isFinite(stock) || stock < 0) {
+    if (stock !== null && (!Number.isFinite(stock) || stock < 0)) {
       return alert('Stock must be a valid, non-negative number.');
     }
 
+    const productFields = { ...form, hsnSac: validateHsn(form.hsnSac), ...validateUnit(form) };
     const entry = {
-      ...form,
-      id: edit || `P${Date.now()}`,
+      ...productFields,
+      id: edit || `P-${createTemporaryId()}`,
       number,
       name,
       price,
+      categoryId: categories.find((category) => category.active && category.name === form.category)?.id || (edit && products.find(item => item.id === edit)?.category === form.category ? products.find(item => item.id === edit)?.categoryId : "") || "",
       purchasePrice, // Stored cost floor for discounts. Null means not configured.
       salePrice, // null means that a sale price has not been set.
-      gst,
       stock,
     };
 
-    update('products', (previous) =>
+    productSavePending.current = true;
+    setSavingProduct(true);
+    try {
+      const saved = await update('products', (previous) =>
       edit
         ? previous.map((product) => product.id === edit ? entry : product)
-        : [...previous, entry]
-    );
-    setOpen(false);
+        : [...previous, entry],
+        { returnSaved: Boolean(quickAdd) }
+      );
+      if (saved && quickAdd) {
+        await refresh();
+        quickAdd.select(saved);
+      } else if (saved) setOpen(false);
+    } finally {
+      productSavePending.current = false;
+      setSavingProduct(false);
+    }
   }
 
   function remove(id) {
@@ -1332,35 +1719,48 @@ export function Products() {
   const fields = [
     ['number', 'Product Number *'],
     ['name', 'Product Name *'],
-    ['hsnSac', 'HSN/SAC'],
-    ['category', 'Category'],
+    ['sku', 'SKU'],
+    ['barcode', 'Barcode'],
+    ['brand', 'Brand'],
+    ['model', 'Model'],
     ['price', 'Unit Rate (₹)'],
-    ['purchasePrice', 'Purchase Price / Cost (₹)'],
+    ...(isSuperAdmin ? [['purchasePrice', 'Purchase Price / Cost (INR)']] : []),
     ['salePrice', 'Sale Price (₹)'],
-    ['gst', 'GST Rate (%)'],
-    ['stock', 'Available Stock'],
+    ['hsnSac', 'HSN/SAC'],
+    ...(!form.inventory && !edit ? [['stock', 'Available Stock']] : []),
   ];
 
   return (
     <>
+      <div className={quickAdd ? "hidden" : undefined}>
       <Top
         title="Products & Services"
-        subtitle="Manage product numbers, unit rates, sale prices, GST and stock."
-        action={
-          <Button onClick={() => begin()}>
-            <Plus size={17} /> Add Product
-          </Button>
-        }
+        subtitle="Manage product numbers, unit rates, sale prices and stock."
+        action={canCreate ? <Button onClick={() => begin()}><Plus size={17} /> Add Product</Button> : null}
       />
 
+      <InventoryActions admin={admin} products={products} refresh={refresh} categories={categories} setCategories={setCategories} />
+      <div className="mb-4 grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
+        {["In stock", "Low stock", "Out of stock"].map(status => <div key={status} className="panel p-3"><p>{status}</p><strong>{products.filter(item => inventoryStatus(item) === status).length}</strong></div>)}
+        <div className="panel p-3"><p>Products</p><strong>{products.filter(item => !isServiceProduct(item)).length}</strong></div>
+        <div className="panel p-3"><p>Services</p><strong>{products.filter(isServiceProduct).length}</strong></div>
+        {isSuperAdmin && <div className="panel p-3"><p>Inventory purchase value</p><strong>{currency(products.reduce((sum, item) => {
+          const cost = productPurchasePrice(item);
+          return sum + (!isServiceProduct(item) && item.stock != null && cost !== null ? Number(item.stock) * cost / (item.inventory?.purchase.factor || 1) : 0);
+        }, 0))}</strong><p className="text-xs text-slate-500">Tracked stock with known cost</p></div>}
+      </div>
       <div className="panel p-4">
+        <label className="mb-3 block max-w-xs">Type<select className="field" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}><option value="">All</option><option value="product">Product</option><option value="service">Service</option></select></label>
+        <label className="mb-3 block max-w-xs">Stock status<select className="field" value={stockFilter} onChange={(event) => setStockFilter(event.target.value)}>
+          <option value="">All</option>{["In stock", "Low stock", "Out of stock", "Not tracked"].map(status => <option key={status}>{status}</option>)}
+        </select></label>
         <div className="relative mb-4 max-w-lg">
           <Search size={17} className="absolute left-3 top-3 muted" />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="field !pl-10"
-            placeholder="Search product number or name"
+            placeholder="Search name, number, category or unit"
           />
         </div>
 
@@ -1371,12 +1771,14 @@ export function Products() {
                 {[
                   'Product No.',
                   'Product / Service',
-                  'HSN/SAC',
                   'Category',
+                  'HSN/SAC',
+                  'Base Unit',
+                  'Purchase Unit',
+                  'Selling Units',
                   'Unit Rate',
-                  'Purchase Price',
+                  ...(isSuperAdmin ? ['Purchase Price'] : []),
                   'Sale Price',
-                  'GST',
                   'Stock',
                   'Actions',
                 ].map((heading) => <th key={heading}>{heading}</th>)}
@@ -1387,10 +1789,13 @@ export function Products() {
                 <tr key={product.id}>
                   <td className="font-bold text-[#174c94]">{product.number}</td>
                   <td className="font-semibold">{product.name}</td>
-                  <td>{product.hsnSac || '—'}</td>
-                  <td>{product.category}</td>
-                  <td>{currency(product.price)}</td>
-                  <td>{productPurchasePrice(product) === null ? 'Not set' : currency(productPurchasePrice(product))}</td>
+                    <td>{product.category}</td>
+                  <td>{storedHsn(product) || '—'}</td>
+                  <td>{unitLabel(product)}</td>
+                  <td>{unitLabel(product.inventory?.purchase || product)}</td>
+                  <td>{sellingOptions(product).map(option => unitLabel(option)).join(", ") || unitLabel(product)}</td>
+                  <td>{currency(productInvoiceRate(product))}</td>
+                  {isSuperAdmin && <td>{productPurchasePrice(product) === null ? 'Not set' : currency(productPurchasePrice(product))}</td>}
                   <td className="font-bold text-[#174c94]">
                     {product.salePrice !== undefined &&
                      product.salePrice !== null &&
@@ -1398,14 +1803,13 @@ export function Products() {
                       ? currency(Number(product.salePrice))
                       : '—'}
                   </td>
-                  <td>{product.gst}%</td>
-                  <td className={productStockWarning(product) ? 'font-bold text-red-700' : ''}>
-                    {product.category === 'Service' ? '—' : product.stock}
-                    {productStockWarning(product) && <span className="ml-2 text-[11px]">{productStockWarning(product)}</span>}
+                    <td className={productStockWarning(product) ? 'font-bold text-red-700' : ''}>
+                    {isServiceProduct(product) ? "—" : product.stock ?? "—"}
+                    <span className="ml-2 text-[11px]">{inventoryStatus(product)}</span>
                   </td>
                   <td>
                     <div className="flex gap-2">
-                      <button
+                      {canUpdate && <button
                         type="button"
                         title="Edit product"
                         aria-label={`Edit ${product.name}`}
@@ -1413,8 +1817,8 @@ export function Products() {
                         onClick={() => begin(product)}
                       >
                         <Edit2 size={15} />
-                      </button>
-                      <button
+                      </button>}
+                      {canDelete && <button
                         type="button"
                         title="Delete product"
                         aria-label={`Delete ${product.name}`}
@@ -1422,7 +1826,7 @@ export function Products() {
                         onClick={() => remove(product.id)}
                       >
                         <Trash2 size={15} />
-                      </button>
+                      </button>}
                     </div>
                   </td>
                 </tr>
@@ -1432,12 +1836,22 @@ export function Products() {
         </div>
         {!filtered.length && <Empty text="No products match your search." />}
       </div>
+      </div>
 
       {open && (
-        <Modal title={edit ? 'Edit Product' : 'Add Product'} onClose={() => setOpen(false)}>
+        <Modal title={edit ? 'Edit Product' : 'Add Product'} onClose={quickAdd ? quickAdd.close : () => setOpen(false)}>
           <form onSubmit={save} className="grid gap-4 sm:grid-cols-2">
+            <label className="text-sm">Category
+              <input className="field" list="inventory-category-options" value={form.category} onChange={(event) => setForm(previous => ({ ...previous, category: event.target.value }))} />
+              <datalist id="inventory-category-options">{categories.filter(category => category.active).map(category => <option key={category.id} value={category.name} />)}</datalist>
+            </label>
+            <label className="text-sm">Product type<select className="field" value={form.productType || ""} onChange={(event) => setForm(previous => ({ ...previous, productType: event.target.value }))}>
+              <option value="">Use legacy category</option><option value="product">Product</option><option value="service">Service</option>
+            </select></label>
+            <InventoryControls form={form} setForm={setForm} editing={Boolean(edit)} canViewCost={isSuperAdmin} />
+            <Field title={form.inventory ? "Base Inventory Unit" : "Unit"}><BillingUnitFields value={form} onChange={(fields) => setForm((previous) => ({ ...previous, ...fields }))} /></Field>
             {fields.map(([key, label]) => {
-              const numeric = ['price', 'purchasePrice', 'salePrice', 'gst', 'stock'].includes(key);
+              const numeric = ['price', 'purchasePrice', 'salePrice', 'stock'].includes(key);
               return (
                 <div key={key}>
                   <Field title={label}>
@@ -1446,8 +1860,11 @@ export function Products() {
                       className="field"
                       type={numeric ? 'number' : 'text'}
                       min={numeric ? 0 : undefined}
-                      max={key === 'gst' ? 100 : undefined}
-                      step={['price', 'purchasePrice', 'salePrice', 'gst'].includes(key) ? '0.01' : undefined}
+                      step={key === 'stock' ? quantityAttributes(form.unit).step : numeric ? '0.01' : undefined}
+                      placeholder={key === 'hsnSac' ? 'Enter HSN/SAC code' : undefined}
+                      aria-label={label}
+                      maxLength={key === 'hsnSac' ? 8 : undefined}
+                      inputMode={key === 'hsnSac' ? 'numeric' : undefined}
                       value={form[key] ?? ''}
                       onChange={(event) =>
                         setForm((previous) => ({ ...previous, [key]: event.target.value }))
@@ -1458,8 +1875,8 @@ export function Products() {
               );
             })}
             <div className="flex justify-end sm:col-span-2">
-              <button type="submit" className="btn btn-primary">
-                <Save size={16} /> Save Product
+              <button type="submit" className="btn btn-primary" disabled={savingProduct}>
+                <Save size={16} /> {savingProduct ? "Saving?" : edit ? "Save Changes" : "Save Product"}
               </button>
             </div>
           </form>
@@ -1469,8 +1886,10 @@ export function Products() {
   );
 }
 
-export function Payments({ view }) {
+export function Payments({ view, admin }) {
   const { invoices, update } = useStore();
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canUpdate = isSuperAdmin || admin?.permissions?.payments?.update === true;
   const [method, setMethod] = useState('UPI');
   const pending = invoices.filter(x => x.status !== 'Paid'), paid = invoices.filter(x => x.status === 'Paid');
   function mark(id) {
@@ -1483,8 +1902,8 @@ export function Payments({ view }) {
       <div className="flex flex-wrap gap-3 justify-between items-center mb-4">
         <h2 className="card-heading">Outstanding Payments</h2>
         <div className="flex gap-2 items-center text-xs">
-          <span className="muted">Payment method:</span>
-          <select className="field !w-auto" value={method} onChange={e => setMethod(e.target.value)}>{['UPI', 'Cash', 'Bank Transfer', 'Others'].map(x => <option key={x}>{x}</option>)}</select>
+          {canUpdate && <><span className="muted">Payment method:</span>
+          <select className="field !w-auto" value={method} onChange={e => setMethod(e.target.value)}>{BILLING_PAYMENT_METHODS.map(x => <option key={x}>{x}</option>)}</select></>}
         </div>
       </div>
       <div className="table-wrap">
@@ -1506,8 +1925,8 @@ export function Payments({ view }) {
               <td>{niceDate(x.date)}</td>
               <td>
                 <div className="flex gap-2">
-                  <Button kind="light" onClick={() => mark(x.id)}><Check size={14} />Mark Paid</Button>
-                  <button className="btn btn-outline !p-2" onClick={() => openBillInvoice(x.id)}><Eye size={16} /></button>
+                  {canUpdate && <Button kind="light" onClick={() => mark(x.id)}><Check size={14} />Mark Paid</Button>}
+                  {(admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true) && <button className="btn btn-outline !p-2" onClick={() => view(x.id)}><Eye size={16} /></button>}
                 </div>
               </td>
             </tr>
@@ -1533,13 +1952,13 @@ function Metric({ label, value, Icon }) {
   </div>
   );
 }
-export function Reports() {
+export function Reports({ admin }) {
   const { invoices, products, customers } = useStore();
   const paid = invoices.filter(x => x.status === 'Paid'), pending = invoices.filter(x => x.status === 'Pending');
   const methods = ['Cash', 'UPI', 'Bank Transfer', 'Others'];
   function exportCSV() {
     const rows = [['Invoice Number', 'Customer', 'Date', 'Total', 'Status', 'Payment Method'], ...invoices.map(x => [x.id, x.customerName, x.date, x.total, x.status, x.method])];
-    const csv = rows.map(r => r.map(x => '"' + String(x ?? '').replaceAll('"', '""') + '"').join(',')).join('\r\n');
+    const csv = rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }), url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1547,7 +1966,8 @@ export function Reports() {
     a.click();
     URL.revokeObjectURL(url);
   }
-  return <><Top title="Reports & Analytics" subtitle="Review revenue, outstanding amounts and invoice activity." action={<Button onClick={exportCSV}><Download size={16} />Export CSV</Button>} />
+  const canExport = admin?.role === "superadmin" || admin?.permissions?.reports?.export === true;
+  return <><Top title="Reports & Analytics" subtitle="Review revenue, outstanding amounts and invoice activity." action={canExport && <Button onClick={exportCSV}><Download size={16} />Export CSV</Button>} />
     <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Total Invoiced" value={currency(invoices.reduce((s, x) => s + x.total, 0))} Icon={Receipt} /><Metric label="Paid Revenue" value={currency(paid.reduce((s, x) => s + x.total, 0))} Icon={Wallet} /><Metric label="Outstanding" value={currency(pending.reduce((s, x) => s + x.total, 0))} Icon={ChartNoAxesCombined} />
     </div>
     <div className="grid lg:grid-cols-2 gap-5"><SalesGraph />
@@ -1564,13 +1984,19 @@ export function Reports() {
     </div>
   </>;
 }
-export function Settings() {
+export function Settings({ admin }) {
   const { settings, update, reset } = useStore();
-  const [form, setForm] = useState(() => ({ ...(settings || {}) }));
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canUpdate = isSuperAdmin || admin?.permissions?.settings?.update === true;
+  const [form, setForm] = useState(() => {
+    const { gstin: _legacyGstin, ...cleanSettings } = settings || {};
+    return cleanSettings;
+  });
   const [message, setMessage] = useState('');
 
   useEffect(() => {
-    setForm({ ...(settings || {}) });
+    const { gstin: _legacyGstin, ...cleanSettings } = settings || {};
+    setForm(cleanSettings);
   }, [settings]);
 
   const setField = (key, value) => {
@@ -1603,9 +2029,11 @@ export function Settings() {
       return;
     }
 
+    const { gstin: _legacyGstin, ...cleanForm } = form;
+    const { gstin: _savedLegacyGstin, ...cleanSettings } = settings || {};
     const nextSettings = {
-      ...(settings || {}),
-      ...form,
+      ...cleanSettings,
+      ...cleanForm,
       bankAccountName: String(form.bankAccountName || '').trim(),
       bankName: String(form.bankName || '').trim(),
       bankAccountNumber,
@@ -1632,6 +2060,7 @@ export function Settings() {
       />
 
       <form onSubmit={save} className="max-w-4xl space-y-5">
+        <fieldset disabled={!canUpdate} className="contents">
         <section className="panel p-5 sm:p-6">
           <h2 className="card-heading mb-1">Business Information</h2>
           <p className="muted mb-5 text-xs">Used on your invoice header and seller details.</p>
@@ -1642,8 +2071,7 @@ export function Settings() {
               ['subtitle', 'Business Subtitle'],
               ['phone', 'Contact Number'],
               ['email', 'Business Email'],
-              ['gstin', 'Company GSTIN'],
-              ['invoicePrefix', 'Invoice Prefix'],
+                            ['invoicePrefix', 'Invoice Prefix'],
             ].map(([key, title]) => (
               <Field key={key} title={title}>
                 <input
@@ -1732,7 +2160,7 @@ export function Settings() {
           </p>
         )}
 
-        <div className="flex flex-wrap gap-3">
+        {canUpdate && <div className="flex flex-wrap gap-3">
           <button type="submit" className="btn btn-primary">
             <Save size={16} /> Save Business & Bank Details
           </button>
@@ -1748,7 +2176,8 @@ export function Settings() {
           >
             <RotateCcw size={16} /> Reset Data
           </button>
-        </div>
+        </div>}
+        </fieldset>
       </form>
 
       <p className="muted mt-5 max-w-3xl text-xs leading-6">

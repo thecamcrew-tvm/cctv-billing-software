@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   FilePlus2,
@@ -10,47 +10,96 @@ import {
   CreditCard,
   Settings,
   LogOut,
-  Search,
+
   Bell,
   ChevronDown,
   CalendarDays,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   X,
   Cctv,
   MapPin,
   ShieldCheck,
   ReceiptText,
   Wrench,
+  UserCog,
 } from "lucide-react";
+import AdminSearch from "./AdminSearch";
 import { useStore } from "@/lib/store";
 
-const NAV_ITEMS = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { id: "service", label: "Service", icon: Wrench },
-  { id: "new-invoice", label: "New Invoice", icon: FilePlus2 },
-  { id: "invoices", label: "Invoices", icon: Files },
-  { id: "customers", label: "Customers", icon: Users },
-  { id: "products", label: "Products", icon: Package },
-  { id: "reports", label: "Reports", icon: ChartNoAxesCombined },
-  { id: "payments", label: "Payments", icon: CreditCard },
-  { id: "settings", label: "Settings", icon: Settings },
-];
+import styles from "./ShellRail.module.css";
 
-export default function Shell({ page, setPage, children }) {
+const SIDEBAR_PREFERENCE = "camcrew-sidebar-collapsed";
+
+const NAV_GROUPS = [
+  ["Workspace", [{ id: "dashboard", label: "Dashboard", icon: LayoutDashboard }]],
+  ["Service Management", [
+    { id: "service", label: "Service Requests", icon: Wrench },
+    { id: "workshop", label: "Workshop", icon: Package },
+  ]],
+  ["Sales & Billing", [
+    { id: "new-invoice", label: "New Invoice", icon: FilePlus2 },
+    { id: "invoices", label: "Invoices", icon: Files },
+    { id: "customers", label: "Customers", icon: Users },
+    { id: "payments", label: "Payments", icon: CreditCard },
+  ]],
+  ["Inventory", [{ id: "products", label: "Products", icon: Package }]],
+  ["Finance", [{ id: "reports", label: "Reports", icon: ChartNoAxesCombined }]],
+  ["Administration", [
+    { id: "settings", label: "Settings", icon: Settings },
+    { id: "admin-management", label: "Admin Management", icon: UserCog, superAdminOnly: true },
+  ]],
+];
+const NAV_ITEMS = NAV_GROUPS.flatMap(([, items]) => items);
+
+export default function Shell({ page, setPage, children, admin, onSearchSelect }) {
   const { settings } = useStore();
+  const isSuperAdmin = admin?.role === "superadmin";
+  const canPage = (id) => {
+    if (isSuperAdmin) return true;
+    const module = id === "new-invoice" ? "newInvoice" : id;
+    if (id === "workshop" && admin?.permissions?.service?.view !== true) return false;
+    if (id === "new-invoice") return (admin?.permissions?.newInvoice?.view === true && admin?.permissions?.newInvoice?.create === true) || admin?.permissions?.invoices?.create === true;
+    return admin?.permissions?.[module]?.view === true;
+  };
+  const visibleNavGroups = NAV_GROUPS.map(([label, items]) => [
+    label, items.filter((item) => item.superAdminOnly ? isSuperAdmin : canPage(item.id)),
+  ]).filter(([, items]) => items.length);
+  const canViewService = isSuperAdmin || admin?.permissions?.service?.view === true;
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [search, setSearch] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
+  const [animateSidebar, setAnimateSidebar] = useState(false);
+
+  useLayoutEffect(() => {
+    try { setCollapsed(window.localStorage.getItem(SIDEBAR_PREFERENCE) === "1"); }
+    catch { /* Storage is optional. */ }
+  }, []);
+
+  function toggleSidebar() {
+    const next = !collapsed;
+    setCollapsed(next);
+    setAnimateSidebar(true);
+    try { window.localStorage.setItem(SIDEBAR_PREFERENCE, next ? "1" : "0"); }
+    catch { /* Keep the in-memory preference. */ }
+  }
+
   const [profileOpen, setProfileOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [serviceRequests, setServiceRequests] = useState([]);
+  const [newServiceRequests, setServiceRequests] = useState([]);
+  const [newRequestCount, setNewRequestCount] = useState(0);
+  const notificationRequest = useRef(null);
   const [notificationsLoading, setNotificationsLoading] = useState(false);
   const [notificationsError, setNotificationsError] = useState("");
-  const newServiceRequests = serviceRequests.filter((item) => (item.status || "new") === "new");
 
   const loadServiceNotifications = useCallback(async () => {
+    if (!canViewService || notificationRequest.current) return;
+    const controller = new AbortController();
+    notificationRequest.current = controller;
     setNotificationsLoading(true);
     try {
-      const response = await fetch("/api/admin/client-requests", {
+      const response = await fetch("/api/admin/client-requests?mode=notifications", {
+        signal: controller.signal,
         credentials: "same-origin",
         cache: "no-store",
       });
@@ -58,43 +107,52 @@ export default function Shell({ page, setPage, children }) {
       if (!response.ok) {
         throw new Error(data.error || `Request failed (${response.status})`);
       }
+      if (controller.signal.aborted) return;
       setServiceRequests(Array.isArray(data.requests) ? data.requests : []);
+      setNewRequestCount(Number.isSafeInteger(data.count) ? data.count : 0);
       setNotificationsError("");
     } catch (error) {
-      setNotificationsError(error.message || "Could not load service notifications.");
+      if (!controller.signal.aborted) setNotificationsError(error.message || "Could not load service notifications.");
     } finally {
-      setNotificationsLoading(false);
+      if (notificationRequest.current === controller) {
+        notificationRequest.current = null;
+        setNotificationsLoading(false);
+      }
     }
-  }, []);
+  }, [canViewService]);
 
   // Load immediately, then poll while the admin dashboard is open.
   // No additional database permission is given to the browser.
   useEffect(() => {
+    if (!canViewService) return undefined;
     void loadServiceNotifications();
     const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void loadServiceNotifications();
-      }
+      if (document.visibilityState === "visible") void loadServiceNotifications();
     }, 45000);
-    return () => window.clearInterval(interval);
-  }, [loadServiceNotifications]);
+    const refresh = () => {
+      notificationRequest.current?.abort();
+      notificationRequest.current = null;
+      void loadServiceNotifications();
+    };
+    window.addEventListener("camcrew-service-requests-changed", refresh);
+    return () => {
+      window.removeEventListener("camcrew-service-requests-changed", refresh);
+      window.clearInterval(interval);
+      notificationRequest.current?.abort();
+      notificationRequest.current = null;
+    };
+  }, [loadServiceNotifications, canViewService]);
   const profileRef = useRef(null);
   const notificationsRef = useRef(null);
 
   const navigate = (nextPage) => {
-    setPage(nextPage);
+    if (setPage(canPage(nextPage) ? nextPage : "dashboard") === false) return;
     setMobileOpen(false);
     setProfileOpen(false);
     setNotificationsOpen(false);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const searchInvoices = (event) => {
-    event?.preventDefault();
-    // Existing Invoices component reads this key in its useEffect.
-    sessionStorage.setItem("cam-crew-search", search.trim());
-    navigate("invoices");
-  };
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -121,42 +179,52 @@ export default function Shell({ page, setPage, children }) {
     return () => document.removeEventListener("pointerdown", closeOnOutsideClick);
   }, []);
 
-  const sidebar = (
-    <div className="flex h-full flex-col bg-gradient-to-b from-[#071e49] via-[#0a2d65] to-[#04152f] px-3 py-5 text-white">
-      <div className="mb-8 px-2 text-center">
-        <div className="relative inline-flex h-14 w-20 items-center justify-center">
-          <div className="absolute h-10 w-16 -rotate-[22deg] rounded-[50%] border-l-[3px] border-t-[3px] border-[#e4ad44]" />
+  const renderSidebar = (desktop = false) => (
+    <div data-rail={desktop && collapsed ? "compact" : undefined} className={styles.navigation + " flex h-full flex-col bg-gradient-to-b from-[#071e49] via-[#0a2d65] to-[#04152f] px-3 py-5 text-white"}>
+      {desktop && <button type="button" className={styles.toggle} onClick={toggleSidebar}
+        aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+        aria-expanded={!collapsed} aria-controls="desktop-admin-navigation">
+        {collapsed ? <PanelLeftOpen size={19} aria-hidden="true" /> : <PanelLeftClose size={19} aria-hidden="true" />}
+      </button>}
+      <div className={styles.brand + " mb-8 px-2 text-center"}>
+        <div className={styles.logo + " relative inline-flex h-14 w-20 items-center justify-center"}>
+          <div className={styles.logoRing + " absolute h-10 w-16 -rotate-[22deg] rounded-[50%] border-l-[3px] border-t-[3px] border-[#e4ad44]"} />
           <Cctv className="relative text-[#f6f9ff] drop-shadow-[0_2px_8px_rgba(228,173,68,0.25)]" size={45} strokeWidth={1.7} />
         </div>
-        <div className="mt-1 text-[18px] font-extrabold leading-tight">
+        <div className={styles.brandText + " mt-1 text-[18px] font-extrabold leading-tight"}>
           {settings?.company || "The Cam Crew_TVM"}
         </div>
-        <div className="mt-1 text-[10px] text-[#c4d4ee]">
+        <div className={styles.brandText + " mt-1 text-[10px] text-[#c4d4ee]"}>
           {settings?.subtitle || "Automation & Security Surveillance"}
         </div>
-        <div className="mx-auto mt-5 h-[2px] w-16 rounded-full bg-gradient-to-r from-[#c48720] via-[#ffd779] to-[#c48720]" />
+        <div className={styles.brandText + " mx-auto mt-5 h-[2px] w-16 rounded-full bg-gradient-to-r from-[#c48720] via-[#ffd779] to-[#c48720]"} />
       </div>
 
-      <nav aria-label="Main navigation" className="flex-1 space-y-1">
-        {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+      <nav id={desktop ? "desktop-admin-navigation" : undefined} aria-label="Main navigation" className="flex-1 space-y-1">
+        {visibleNavGroups.map(([group, items]) => <div key={group} className="space-y-1" role="group" aria-label={group}>
+          <p aria-hidden="true" className={styles.brandText + " px-4 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-wide text-slate-300"}>{group}</p>
+          {items.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
             aria-current={page === id ? "page" : undefined}
+            aria-label={label}
             onClick={() => navigate(id)}
-            className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-left text-[13px] transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#e4ad44] ${
+            className={styles.navItem + " " + `flex w-full items-center gap-3 rounded-xl px-4 py-3 text-left text-[13px] transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#e4ad44] ${
               page === id
                 ? "bg-gradient-to-r from-[#174c94] to-[#0b2d64] font-bold text-white shadow-[0_7px_20px_rgba(0,0,0,0.22)] ring-1 ring-[#e4ad44]/50"
                 : "text-[#d5e2f5] hover:bg-white/10 hover:text-[#ffd779]"
             }`}
           >
             <Icon size={19} strokeWidth={1.8} />
-            {label}
+            <span className={styles.navLabel}>{label}</span>
+            {desktop && collapsed && <span className={styles.tooltip} aria-hidden="true">{label}</span>}
           </button>
-        ))}
+          ))}
+        </div>)}
       </nav>
 
-      <div className="relative mt-7 min-h-[156px] overflow-hidden rounded-2xl border border-[#e4ad44]/30 bg-gradient-to-br from-[#174c94]/75 to-[#071b43] p-4 pt-6">
+      <div className={styles.brandText + " relative mt-7 min-h-[156px] overflow-hidden rounded-2xl border border-[#e4ad44]/30 bg-gradient-to-br from-[#174c94]/75 to-[#071b43] p-4 pt-6"}>
         <Cctv
           size={132}
           strokeWidth={1}
@@ -175,20 +243,22 @@ export default function Shell({ page, setPage, children }) {
       <div className="mt-4 border-t border-white/10 pt-3">
         <a
           href="/admin/logout"
+          aria-label="Logout"
           onClick={() => setMobileOpen(false)}
-          className="flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-semibold text-[#ffced2] transition hover:bg-red-500/15 hover:text-white"
+          className={styles.navItem + " flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-semibold text-[#ffced2] transition hover:bg-red-500/15 hover:text-white"}
         >
           <LogOut size={19} strokeWidth={1.8} />
-          <span>Logout</span>
+          <span className={styles.navLabel}>Logout</span>
+          {desktop && collapsed && <span className={styles.tooltip} aria-hidden="true">Logout</span>}
         </a>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-[#f5f8fe] text-[#10294f]">
-      <aside className="app-sidebar fixed inset-y-0 left-0 z-30 hidden w-[244px] lg:block">
-        {sidebar}
+    <div className={styles.shell + " min-h-screen bg-[#f5f8fe] text-[#10294f]"} data-sidebar={collapsed ? "collapsed" : "expanded"} data-animate={animateSidebar}>
+      <aside className={styles.desktop + " app-sidebar fixed inset-y-0 left-0 z-30 hidden lg:block"}>
+        {renderSidebar(true)}
       </aside>
 
       {mobileOpen && (
@@ -208,47 +278,27 @@ export default function Shell({ page, setPage, children }) {
             >
               <X size={20} />
             </button>
-            {sidebar}
+            {renderSidebar()}
           </aside>
         </>
       )}
 
-      <div className="app-main lg:ml-[244px]">
+      <div className={styles.main + " app-main min-w-0"}>
         <header className="app-topbar sticky top-0 z-20 flex h-[70px] items-center justify-between gap-3 border-b border-[#dfe7f4] bg-white/95 shadow-[0_2px_14px_rgba(7,30,73,0.05)] px-4 backdrop-blur sm:gap-5 lg:px-8">
-          <form onSubmit={searchInvoices} className="flex min-w-0 flex-1 items-center gap-3">
-            <button
-              type="button"
-              aria-label="Open navigation"
-              className="text-[#071e49] lg:hidden"
-              onClick={() => setMobileOpen(true)}
-            >
-              <Menu size={22} />
-            </button>
-            <div className="relative max-w-[480px] flex-1">
-              <Search
-                size={18}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-[#71829d]"
-              />
-              <input
-                className="field !h-10 !border-[#dbe5f2] !bg-[#f5f8fe] !pl-10 !text-[#10294f] focus:!border-[#174c94] focus:!ring-2 focus:!ring-[#174c94]/15"
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search invoices and customers"
-                aria-label="Search invoices"
-              />
-            </div>
-            <button type="submit" className="btn btn-light hidden sm:inline-flex">
-              Search
-            </button>
-          </form>
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <button type="button" aria-label="Open navigation" className="text-[#0C1C33] lg:hidden" onClick={() => setMobileOpen(true)}><Menu size={22} /></button>
+            <span className="hidden shrink-0 text-sm font-semibold text-[#0C1C33] xl:inline">
+              {NAV_ITEMS.find((item) => item.id === page)?.label || "Invoice details"}
+            </span>
+            {["customers", "products", "invoices", "service"].some(canPage) && <AdminSearch onSelect={onSearchSelect} />}
+          </div>
 
           <div className="flex shrink-0 items-center gap-3 sm:gap-4">
-            <div className="relative" ref={notificationsRef}>
+            {canViewService && <div className="relative" ref={notificationsRef}>
               <button
                 type="button"
                 title="Service notifications"
-                aria-label={`Notifications: ${newServiceRequests.length} new service requests`}
+                aria-label={`Notifications: ${newRequestCount} new service requests`}
                 aria-expanded={notificationsOpen}
                 onClick={() => {
                   setNotificationsOpen((old) => !old);
@@ -258,9 +308,9 @@ export default function Shell({ page, setPage, children }) {
                 className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-[#e3eaf5] bg-[#f5f8fe] text-[#173967] transition hover:border-[#e4ad44] hover:bg-[#edf3fd]"
               >
                 <Bell size={20} />
-                {newServiceRequests.length > 0 && (
+                {newRequestCount > 0 && (
                   <span className="absolute -right-2 -top-2 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold leading-none text-white">
-                    {newServiceRequests.length > 99 ? "99+" : newServiceRequests.length}
+                    {newRequestCount > 99 ? "99+" : newRequestCount}
                   </span>
                 )}
               </button>
@@ -271,7 +321,7 @@ export default function Shell({ page, setPage, children }) {
                     <div>
                       <p className="text-sm font-bold text-[#10294f]">Client service messages</p>
                       <p className="mt-1 text-xs text-[#70829c]">
-                        {newServiceRequests.length} new service request{newServiceRequests.length === 1 ? "" : "s"}
+                        {newRequestCount} new service request{newRequestCount === 1 ? "" : "s"}
                       </p>
                     </div>
                     <button
@@ -297,9 +347,9 @@ export default function Shell({ page, setPage, children }) {
                   )}
 
                   <div className="max-h-[340px] overflow-y-auto">
-                    {notificationsLoading && serviceRequests.length === 0 ? (
+                    {notificationsLoading && newRequestCount === 0 ? (
                       <p className="p-5 text-center text-xs text-[#70829c]">Loading notifications...</p>
-                    ) : newServiceRequests.length === 0 && !notificationsError ? (
+                    ) : newRequestCount === 0 && !notificationsError ? (
                       <p className="p-5 text-center text-xs text-[#70829c]">No new service requests.</p>
                     ) : (
                       newServiceRequests.slice(0, 5).map((item) => (
@@ -336,7 +386,7 @@ export default function Shell({ page, setPage, children }) {
                   </button>
                 </div>
               )}
-            </div>
+            </div>}
 
             <div className="hidden items-center gap-2 border-l border-[#e2eaf5] pl-4 text-[12px] font-semibold text-[#425b7e] md:flex">
               <CalendarDays size={18} />
@@ -359,21 +409,22 @@ export default function Shell({ page, setPage, children }) {
                 }}
               >
                 <span className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-[#174c94] to-[#071e49] ring-2 ring-[#e4ad44]/60 font-bold text-white">
-                  A
+                  {(admin?.name || "A").trim().slice(0, 1).toUpperCase()}
                 </span>
-                <span className="hidden text-sm font-bold sm:block">Admin</span>
+                <span className="hidden text-sm font-bold sm:block">{admin?.name || "Admin"}</span>
                 <ChevronDown size={16} />
               </button>
               {profileOpen && (
-                <div className="panel absolute right-0 top-12 w-44 border border-[#dce5f3] bg-white p-2 shadow-[0_20px_45px_rgba(7,30,73,0.16)]">
-                  <button
+                <div className="panel absolute right-0 top-12 w-52 border border-[#dce5f3] bg-white p-2 shadow-[0_20px_45px_rgba(7,30,73,0.16)]">
+                  <div className="border-b border-[#e5ebf5] px-3 pb-3 pt-2"><p className="truncate text-sm font-bold text-[#10294f]">{admin?.name || "Admin"}</p><p className="mt-0.5 truncate text-[11px] text-[#7587a0]">{admin?.email || ""}</p><p className="mt-1 text-[10px] font-bold uppercase tracking-wide text-[#174c94]">{isSuperAdmin ? "Super Admin" : "Admin"}</p></div>
+                  {(isSuperAdmin || admin?.permissions?.settings?.view) && <button
                     type="button"
                     className="block w-full rounded-lg p-3 text-left text-sm text-[#10294f] hover:bg-[#f0f5fd]"
                     onClick={() => navigate("settings")}
                   >
                     Business settings
-                  </button>
-                  <button
+                  </button>}
+                  {(isSuperAdmin || admin?.permissions?.invoices?.print || admin?.permissions?.newInvoice?.create || admin?.permissions?.invoices?.create) && <button
                     type="button"
                     className="flex w-full items-center gap-2 rounded-lg p-3 text-left text-sm text-[#10294f] hover:bg-[#f0f5fd]"
                     onClick={() => {
@@ -383,7 +434,7 @@ export default function Shell({ page, setPage, children }) {
                   >
                     <ReceiptText size={16} />
                     Bill editor
-                  </button>
+                  </button>}
                   <div className="my-1 border-t border-[#e5ebf5]" />
                   <a
                     href="/admin/logout"
@@ -398,7 +449,8 @@ export default function Shell({ page, setPage, children }) {
           </div>
         </header>
 
-        <main className="content-scroll mx-auto max-w-[1700px] px-4 py-7 sm:px-6 lg:px-7">
+        <main className="content-scroll mx-auto max-w-[1700px] px-4 py-7 sm:px-6 lg:px-7"
+          style={page === "new-invoice" ? { overflowX: "clip" } : undefined}>
           {children}
         </main>
       </div>

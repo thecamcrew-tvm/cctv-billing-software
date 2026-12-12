@@ -321,7 +321,7 @@ export default function ClientRequestPage() {
               <div><span><Headphones size={20}/></span><div><b>Team follow-up</b><small>We will use your details to contact you.</small></div></div>
               <div><span><MapPin size={20}/></span><div><b>Local service</b><small>Pothencode & Vizhinjam, Trivandrum.</small></div></div>
             </div>
-            <div className={styles.callBox}><Phone size={22}/><div><small>Prefer to speak with us?</small><a href="tel:+918891177850">8891177850 <ArrowRight size={15}/></a></div></div>
+            <div className={styles.callBox}><Phone size={22}/><div><small>Prefer to speak with us?</small><a href="tel:+918891177768">8891177768 <ArrowRight size={15}/></a></div></div>
           </aside>
 
           <section className={styles.formCard} aria-label="Client service request form">

@@ -1,7 +1,7 @@
 
 /* =========================================================
    THE CAM CREW_TVM
-   CLASSIC GST INVOICE - bill.css
+   CLASSIC INVOICE - bill.css
 ========================================================= */
 
 .gst-invoice-app,
@@ -577,6 +577,10 @@
   font-family: Arial, sans-serif;
 }
 
+.gst-products-table td {
+  overflow-wrap: anywhere;
+}
+
 .gst-products-table th {
   background: #eee;
   font-size: 9px;
@@ -1003,7 +1007,46 @@ textarea.gst-field {
   margin: 0;
 }
 
+.invoice-print-only {
+  display: none;
+}
+
+.gst-invoice-draft-mark {
+  padding: 3px;
+  margin-bottom: 4px;
+  border: 1px solid #555;
+  text-align: center;
+  letter-spacing: .18em;
+  font-weight: 700;
+}
+
+@media screen {
+  .billing-preview-scale {
+    min-width: 210mm;
+    zoom: var(--billing-preview-zoom, 1);
+  }
+
+  .billing-split-preview {
+    container-type: inline-size;
+    overflow-x: auto;
+  }
+
+  .billing-split-preview .gst-invoice-app {
+    min-width: 210mm;
+    zoom: .6;
+    zoom: clamp(.32, calc(100cqw / 820px), .9);
+  }
+
+  .gst-invoice-embedded {
+    overflow-x: auto;
+  }
+}
+
 @media print {
+  .invoice-print-only {
+    display: block;
+  }
+
   html,
   body {
     margin: 0 !important;
@@ -1053,6 +1096,10 @@ textarea.gst-field {
 
   .gst-products-table {
     break-inside: auto;
+  }
+
+  .gst-products-scroll {
+    overflow: visible;
   }
 
   .gst-products-table thead,

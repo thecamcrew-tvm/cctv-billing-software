@@ -11,7 +11,7 @@ function toPaise(value) {
 }
 
 export function productPurchasePrice(product) {
-  if (!product || typeof product !== "object") return null;
+  if (!product || product.costRestricted || typeof product !== "object") return null;
   const keys = ["purchasePrice", "costPrice", "buyPrice", "buyingPrice", "purchaseAmount"];
   for (const key of keys) {
     const amount = validMoney(product[key]);
@@ -19,11 +19,12 @@ export function productPurchasePrice(product) {
   }
   // Backward compatibility for older Products with Unit Rate and Sale Price:
   // Unit Rate is treated as the cost floor ONLY when a distinct Sale Price exists.
-  if (validMoney(product.salePrice) !== null) return validMoney(product.price);
+  if (!product.inventory && validMoney(product.salePrice) !== null) return validMoney(product.price);
   return null;
 }
 
 export function isServiceProduct(product) {
+  if (product?.productType === "product" || product?.productType === "service") return product.productType === "service";
   const category = String(product?.category ?? "").trim().toLowerCase();
   return category === "service" || category.startsWith("service ") || category.startsWith("services");
 }
@@ -42,7 +43,7 @@ export function maxAllowedLineDiscount(line, product) {
   const grossPaise = toPaise(qty * rate);
   if (line?.isService || isServiceProduct(product)) return grossPaise / 100;
   const purchase = purchasePriceForLine(line, product);
-  if (purchase === null) return 0;
+  if (purchase === null) return product?.costRestricted ? grossPaise / 100 : 0;
   const minAmountPaise = Math.ceil(qty * purchase * 100 - 1e-7);
   return Math.max(0, grossPaise - minAmountPaise) / 100;
 }
