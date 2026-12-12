@@ -1,0 +1,90 @@
+{
+  "projectId": "demo-camcrew-reconcile-1797074720814",
+  "mode": "dry-run",
+  "productCount": 8,
+  "registryCount": 3,
+  "issues": [
+    {
+      "kind": "duplicate_number",
+      "normalized": "000ab",
+      "products": [
+        {
+          "productId": "a",
+          "number": " 000Ab "
+        },
+        {
+          "productId": "b",
+          "number": "000ab"
+        }
+      ],
+      "exactDuplicate": false,
+      "caseVariant": true,
+      "whitespaceVariant": true,
+      "proposedAction": "Choose the one product that keeps this number and approve unique replacements for the others. Keep document IDs and invoice references."
+    },
+    {
+      "kind": "empty_number",
+      "productId": "d",
+      "number": "  ",
+      "proposedAction": "Confirm the original identifier or approve a unique replacement as text; preserve leading zeros and the document ID."
+    },
+    {
+      "kind": "invalid_claim",
+      "claimId": "broken",
+      "proposedAction": "Check the claim key, normalized number and owning document against the backup before approving repairs."
+    },
+    {
+      "kind": "invalid_number",
+      "productId": "e",
+      "proposedAction": "Confirm the original identifier or approve a unique replacement as text; preserve leading zeros and the document ID."
+    },
+    {
+      "kind": "invalid_record",
+      "productId": "h",
+      "fields": [
+        "stock"
+      ],
+      "proposedAction": "Verify the recorded fields against an approved source before assigning a claim."
+    },
+    {
+      "kind": "missing_number",
+      "productId": "c",
+      "proposedAction": "Confirm the original identifier or approve a unique replacement as text; preserve leading zeros and the document ID."
+    },
+    {
+      "kind": "registry_conflict",
+      "normalized": "008",
+      "claimId": "cc1af790b8e0c7460a7d41f6b57105ac04b4cac6a1edf9653bf85b006b77ee80",
+      "products": [
+        {
+          "productId": "g",
+          "number": "008"
+        }
+      ],
+      "claimedProductId": "old-owner",
+      "proposedAction": "Resolve ownership before any backfill. Do not overwrite the reservation."
+    },
+    {
+      "kind": "reserved_number",
+      "claimId": "037fcfcceebbb5cf79562ec50a53328ed5ccdb5d1c7b0ce58e44a32925160aaf",
+      "normalized": "previous-f",
+      "productId": "f",
+      "proposedAction": "Keep this reservation unless the business explicitly approves reassignment."
+    },
+    {
+      "kind": "reserved_number",
+      "claimId": "cc1af790b8e0c7460a7d41f6b57105ac04b4cac6a1edf9653bf85b006b77ee80",
+      "normalized": "008",
+      "productId": "old-owner",
+      "proposedAction": "Keep this reservation unless the business explicitly approves reassignment."
+    }
+  ],
+  "proposedClaims": [
+    {
+      "id": "629f4cf9337b0d0c76f305d860f98894cfa8c279516b425747514ca8710deb97",
+      "number": "007",
+      "productId": "f"
+    }
+  ],
+  "dataset": "Isolated fixture data only"
+}
