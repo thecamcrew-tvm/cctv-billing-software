@@ -462,3 +462,70 @@
     transition: none;
   }
 }
+
+/* ===================================
+   BACK TO HOME BUTTON
+=================================== */
+
+.cam-admin-home-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 10px 16px;
+  margin-bottom: 24px;
+  border: 1px solid #dbe3ef;
+  border-radius: 10px;
+  background: #f8fafc;
+  color: #174c94;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    transform 0.2s ease;
+}
+
+.cam-admin-home-btn svg {
+  flex-shrink: 0;
+}
+
+.cam-admin-home-btn:hover {
+  background: #eaf1ff;
+  border-color: #174c94;
+  color: #174c94;
+  transform: translateX(-3px);
+}
+
+.cam-admin-home-btn:active {
+  transform: translateX(0);
+}
+
+.cam-admin-home-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 3px;
+}
+
+/* MOBILE RESPONSIVE */
+
+@media (max-width: 640px) {
+  .cam-admin-home-btn {
+    padding: 9px 13px;
+    margin-bottom: 20px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cam-admin-home-btn {
+    transition: none;
+  }
+
+  .cam-admin-home-btn:hover {
+    transform: none;
+  }
+}

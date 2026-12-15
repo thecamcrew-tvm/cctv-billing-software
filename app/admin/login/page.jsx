@@ -1,12 +1,15 @@
+
 "use client";
 
-import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   Eye,
   EyeOff,
   LockKeyhole,
   Mail,
-  ArrowRight,
   ShieldCheck,
   ReceiptText,
   Wrench,
@@ -18,7 +21,9 @@ import "./login.css";
 const DASHBOARD_PATH = "/admin/dashboard";
 
 function getSafeDestination() {
-  const next = new URLSearchParams(window.location.search).get("next");
+  const next = new URLSearchParams(
+    window.location.search
+  ).get("next");
 
   if (
     !next ||
@@ -38,7 +43,6 @@ function getSafeDestination() {
 
     const pathname = target.pathname;
 
-    // '/' redirects to the login screen. Avoid a login redirect loop.
     if (
       pathname === "/" ||
       pathname === "/admin/login" ||
@@ -49,7 +53,6 @@ function getSafeDestination() {
       return DASHBOARD_PATH;
     }
 
-    // Only return routes that exist in this billing app.
     if (
       pathname === DASHBOARD_PATH ||
       pathname === "/bill"
@@ -72,6 +75,7 @@ export default function AdminLoginPage() {
 
   async function handleLogin(event) {
     event.preventDefault();
+
     if (loading) return;
 
     setError("");
@@ -94,23 +98,30 @@ export default function AdminLoginPage() {
       const result = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        setError(result.error || "Unable to sign in. Try again.");
+        setError(
+          result.error || "Unable to sign in. Try again."
+        );
         return;
       }
 
-      // API set the signed admin-session cookie successfully.
       const destination = getSafeDestination();
-const target = new URL(destination, window.location.origin);
 
-if (target.pathname === "/admin/dashboard") {
-  target.searchParams.set("fromLogin", "1");
-}
+      const target = new URL(
+        destination,
+        window.location.origin
+      );
 
-window.location.replace(
-  target.pathname + target.search + target.hash
-);
+      if (target.pathname === DASHBOARD_PATH) {
+        target.searchParams.set("fromLogin", "1");
+      }
+
+      window.location.replace(
+        target.pathname + target.search + target.hash
+      );
     } catch {
-      setError("Unable to reach the server. Check your connection.");
+      setError(
+        "Unable to reach the server. Check your connection."
+      );
     } finally {
       setLoading(false);
     }
@@ -119,6 +130,7 @@ window.location.replace(
   return (
     <main className="cam-admin-login">
       <div className="cam-admin-login-layout">
+
         {/* LEFT SIDE */}
         <section className="cam-admin-login-intro">
           <div className="cam-admin-brand">
@@ -133,7 +145,9 @@ window.location.replace(
                 w_TVM
               </strong>
 
-              <span>Automation &amp; Security Surveillance</span>
+              <span>
+                Automation &amp; Security Surveillance
+              </span>
             </div>
           </div>
 
@@ -156,29 +170,47 @@ window.location.replace(
             <div className="cam-admin-feature-list">
               <div>
                 <ReceiptText size={20} />
-                <span>Billing &amp; Invoice Management</span>
+                <span>
+                  Billing &amp; Invoice Management
+                </span>
               </div>
 
               <div>
                 <Wrench size={20} />
-                <span>Service Requests &amp; Job Tracking</span>
+                <span>
+                  Service Requests &amp; Job Tracking
+                </span>
               </div>
 
               <div>
                 <Headset size={20} />
-                <span>Customer Support Operations</span>
+                <span>
+                  Customer Support Operations
+                </span>
               </div>
             </div>
           </div>
 
           <div className="cam-admin-intro-footer">
-            Pothencode &amp; Vizhinjam, Trivandrum, Kerala
+            Pothencode &amp; Vizhinjam,
+            Trivandrum, Kerala
           </div>
         </section>
 
         {/* RIGHT SIDE */}
         <section className="cam-admin-login-form-panel">
           <div className="cam-admin-login-form-container">
+
+            {/* HOME BUTTON */}
+            <Link
+              href="/"
+              className="cam-admin-home-btn"
+            >
+              <ArrowLeft size={17} />
+              <span>Back to Home</span>
+            </Link>
+
+            {/* LOGIN HEADER */}
             <div className="cam-admin-login-header">
               <div className="cam-admin-login-lock">
                 <LockKeyhole size={24} />
@@ -189,12 +221,14 @@ window.location.replace(
               </div>
 
               <h2>Welcome back</h2>
+
               <p>
                 Enter your admin credentials to continue
                 to the dashboard.
               </p>
             </div>
 
+            {/* LOGIN FORM */}
             <form
               className="cam-admin-login-form"
               onSubmit={handleLogin}
@@ -207,13 +241,16 @@ window.location.replace(
 
                 <div className="cam-admin-input-wrap">
                   <Mail size={18} />
+
                   <input
                     id="cam-admin-email"
                     type="email"
                     autoComplete="username"
                     placeholder="Enter admin email"
                     value={email}
-                    onChange={(event) => setEmail(event.target.value)}
+                    onChange={(event) =>
+                      setEmail(event.target.value)
+                    }
                     required
                     disabled={loading}
                     autoFocus
@@ -232,11 +269,15 @@ window.location.replace(
 
                   <input
                     id="cam-admin-password"
-                    type={showPassword ? "text" : "password"}
+                    type={
+                      showPassword ? "text" : "password"
+                    }
                     autoComplete="current-password"
                     placeholder="Enter password"
                     value={password}
-                    onChange={(event) => setPassword(event.target.value)}
+                    onChange={(event) =>
+                      setPassword(event.target.value)
+                    }
                     required
                     disabled={loading}
                   />
@@ -244,9 +285,13 @@ window.location.replace(
                   <button
                     type="button"
                     className="cam-admin-show-password"
-                    onClick={() => setShowPassword((prev) => !prev)}
+                    onClick={() =>
+                      setShowPassword((prev) => !prev)
+                    }
                     aria-label={
-                      showPassword ? "Hide password" : "Show password"
+                      showPassword
+                        ? "Hide password"
+                        : "Show password"
                     }
                   >
                     {showPassword ? (
@@ -258,32 +303,43 @@ window.location.replace(
                 </div>
               </div>
 
+              {/* ERROR MESSAGE */}
               {error && (
-                <div className="cam-admin-login-error" role="alert">
+                <div
+                  className="cam-admin-login-error"
+                  role="alert"
+                >
                   {error}
                 </div>
               )}
 
+              {/* LOGIN BUTTON */}
               <button
                 type="submit"
                 className="cam-admin-login-submit"
                 disabled={loading}
               >
-                {loading ? "Signing in..." : "Sign in to Dashboard"}
+                {loading
+                  ? "Signing in..."
+                  : "Sign in to Dashboard"}
+
                 {!loading && <ArrowRight size={19} />}
               </button>
 
               <p className="cam-admin-password-help">
-                Contact the system administrator to reset your password.
+                Contact the system administrator
+                to reset your password.
               </p>
             </form>
 
+            {/* SECURITY NOTICE */}
             <div className="cam-admin-login-bottom">
               <ShieldCheck size={15} />
               Authorized staff only
             </div>
           </div>
 
+          {/* COPYRIGHT */}
           <div className="cam-admin-login-copyright">
             © {new Date().getFullYear()} The Cam Crew_TVM
           </div>
