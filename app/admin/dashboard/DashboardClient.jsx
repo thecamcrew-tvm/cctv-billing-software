@@ -118,7 +118,12 @@ function BillingDashboard({ admin }) {
     "admin-management": <SubAdminManagement admin={admin} />,
   };
 
+  // Keep summary projections out of editors. Entering the workspace mounts a full store.
+  const overview = page === "dashboard" && canPage("dashboard");
+  if (!admin) return <div role="status" className="p-8">Loading account permissions...</div>;
   return (
+    <StoreProvider key={overview ? "overview" : "workspace"} overview={overview}
+      allowLegacyImport={overview && admin.role === "superadmin"}>
     <Shell page={page} setPage={go} admin={admin} onSearchSelect={(result) => {
       if (!canPage(result.module)) return;
       if (result.module === "invoices") {
@@ -133,6 +138,7 @@ function BillingDashboard({ admin }) {
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-8 text-center text-sm text-amber-800">This account has no access to the available dashboard modules. Contact the Super Admin.</div>
       )}
     </Shell>
+    </StoreProvider>
   );
 }
 
@@ -161,8 +167,6 @@ export default function AdminDashboardPage() {
   }, []);
 
   return (
-    <StoreProvider allowLegacyImport={admin?.role === "superadmin"}>
-      <BillingDashboard admin={admin} />
-    </StoreProvider>
+    <BillingDashboard admin={admin} />
   );
 }

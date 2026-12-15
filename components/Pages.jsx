@@ -1,4 +1,5 @@
 'use client';
+import { financialSummary, isPending } from "@/lib/financialSummary";
 import { useState, useMemo, useEffect, useRef, useId, useCallback } from 'react';
 import { useStore } from '@/lib/store';
 import { csvCell } from '@/lib/csv';
@@ -16,7 +17,8 @@ import { BillingUnitFields, quantityAttributes } from './billing/BillingUnitFiel
 import { productPurchasePrice, maxAllowedLineDiscount, lineDiscountError, isServiceProduct } from '@/components/billingDiscountLimit';
 import { currency, shortCurrency, niceDate, isoToday } from '@/lib/data';
 import { SummaryCards, SalesGraph, PaymentAnalytics, RecentInvoices, QuickActions } from './Widgets';
-import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Settings as SettingsIcon, RotateCcw, Edit2, CalendarDays, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Settings as SettingsIcon, Edit2, CalendarDays, X, ChevronDown, ChevronUp } from 'lucide-react';
+
 function InvoicePrintJob({ job, customers, settings, close }) {
   const started = useRef(false);
   const originalTitle = useRef(null);
@@ -257,7 +259,7 @@ function SearchableCustomerSelect({ customers = [], selectedCustomer, onSelect }
 }
 
 export function Dashboard({ go, view, admin }) {
-  const { invoices, customers, products, inventorySummary } = useStore();
+  const { invoices, customers, products, customerCount, productCount, inventorySummary } = useStore();
   const stockSummary = admin?.role === "superadmin" || admin?.permissions?.products?.view
     ? products.reduce((summary, product) => {
       const status = inventoryStatus(product);
@@ -273,7 +275,7 @@ export function Dashboard({ go, view, admin }) {
       </div>
       <span className="flex gap-2 items-center bg-white border border-[#eee9da] rounded-xl px-4 py-3 shadow-sm text-xs font-semibold"><CalendarDays size={18} className="text-[#087747]" />{new Date().toLocaleDateString('en-GB', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' })}</span>
     </div>
-    <SummaryCards invoices={invoices} customers={customers} products={products} />
+    <SummaryCards invoices={invoices} customers={customers} products={products} customerCount={customerCount} productCount={productCount} />
     {stockSummary && <section aria-label="Inventory summary" className="mt-5 grid gap-3 sm:grid-cols-3">
       {Object.entries(stockSummary).map(([label, count]) => <div className="panel p-4" key={label}>
         <p className={label === "In stock" ? "muted" : "font-semibold text-amber-800"}>{label}</p>
@@ -381,8 +383,10 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
     }
   }, [autoPrint, canPrint, invoice]);
 
+  const [selectedMethod, selectMethod] = useState('');
   function markPaid() {
-    update('invoices', (records) => records.map((item) => item.id === id ? { ...item, status: 'Paid', method: item.method || 'UPI' } : item));
+    if (!BILLING_PAYMENT_METHODS.includes(selectedMethod)) return;
+    update('invoices', (records) => records.map((item) => item.id === id ? { ...item, status: 'Paid', method: selectedMethod } : item));
   }
 
   return <>
@@ -390,7 +394,10 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
       <Top title="Invoice Details" subtitle={id} action={
         <div className="flex flex-wrap gap-2">
           <Button kind="outline" onClick={() => go('invoices')}><ArrowLeft size={16} />Back</Button>
-          {invoice && canUpdate && invoice.status !== 'Paid' && <Button kind="light" onClick={markPaid} disabled={editing}><Check size={16} />Mark Paid</Button>}
+          {invoice && canUpdate && isPending(invoice) && <><select aria-label="Payment method" value={selectedMethod} onChange={e => selectMethod(e.target.value)}>
+            <option value="">Select method</option>
+            {BILLING_PAYMENT_METHODS.map(m => <option key={m}>{m}</option>)}
+          </select><Button kind="light" onClick={markPaid} disabled={editing || !selectedMethod}><Check size={16} />Mark Paid</Button></>}
           {invoice && canPrint && <Button onClick={() => window.print()} disabled={editing}><Printer size={16} />Print / Save PDF</Button>}
         </div>
       } />
@@ -609,7 +616,8 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     setAddCustomerOpen(true);
   }
 
-  function saveNewCustomer(event) {
+  const creatingCustomer = useRef(false);
+  async function saveNewCustomer(event) {
     event.preventDefault();
     const entry = Object.fromEntries(
       Object.keys(blankCustomer).map((key) => [key, String(newCustomer[key] ?? '').trim()])
@@ -649,14 +657,18 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     };
 
     try {
-      update('customers', (previous) => [...previous, customer]);
+      if (creatingCustomer.current) return;
+      creatingCustomer.current = true;
+      if (!await update('customers', previous => [...previous, customer], { throwOnError: true })) throw new Error('Customer not saved. Try again.');
       setCustomerId(customer.id);
       setAddCustomerOpen(false);
       setNewCustomer({ ...blankCustomer });
       setNewCustomerError('');
     } catch (error) {
       console.error('Unable to add customer:', error);
-      setNewCustomerError('Could not save the customer. Please try again.');
+      setNewCustomerError(error.message);
+    } finally {
+      creatingCustomer.current = false;
     }
   }
 
@@ -785,6 +797,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       if (previewInvoice) setPreviewInvoice(null);
       if (selector) requestAnimationFrame(() => editor.current?.querySelector(selector)?.focus());
     };
+    if (status === 'Paid' && !BILLING_PAYMENT_METHODS.includes(method)) return invalid('Choose a supported payment method.');
     if (!selectedCustomer) return invalid('Select a customer.', '[aria-label="Search and select customer"]');
     if (!isBillingDate(date)) return invalid('Enter a valid invoice date.', '[aria-label="Invoice Date"]');
     if (dueDate && (!isBillingDate(dueDate) || dueDate < date)) return invalid('The due date must be on or after the invoice date.', '[aria-label="Due Date"]');
@@ -1525,7 +1538,26 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
 }
 
 export function Customers({ admin, initialSearch = "" }) {
-  const { customers, update } = useStore();
+  const { customers, update, refresh } = useStore();
+  const busy = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState('');
+  async function persist(change) {
+    if (busy.current) return;
+    busy.current = true;
+    setSaving(true);
+    setProblem('');
+    try {
+      if (!await update('customers', change, { throwOnError: true })) throw new Error('Save unavailable. Try again.');
+      setOpen(false);
+    } catch (error) {
+      setProblem(error.message);
+      if ([404, 409].includes(error.status)) await refresh();
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  }
   const isSuperAdmin = admin?.role === "superadmin";
   const canCreate = isSuperAdmin || admin?.permissions?.customers?.create === true;
   const canUpdate = isSuperAdmin || admin?.permissions?.customers?.update === true;
@@ -1536,6 +1568,7 @@ export function Customers({ admin, initialSearch = "" }) {
       .join(' ').toLowerCase().includes(query.toLowerCase())
   );
   function begin(c) {
+    setProblem('');
     setEdit(c?.id || null);
     setForm(c ? { ...c } : blankCustomer);
     setOpen(true);
@@ -1545,13 +1578,16 @@ export function Customers({ admin, initialSearch = "" }) {
     if (!form.name.trim()) return;
     const { gstin: _legacyGstin, ...customerFields } = form;
     const entry = { ...customerFields, id: edit || `C${Date.now()}` };
-    update('customers', a => edit ? a.map(x => x.id === edit ? entry : x) : [...a, entry]);
-    setOpen(false);
+    persist(rows => {
+      if (edit && !rows.some(row => row.id === edit)) throw new Error('Customer was deleted. Reopen the customer list.');
+      return edit ? rows.map(x => x.id === edit ? entry : x) : [...rows, entry];
+    });
   }
   function remove(id) {
-    if (confirm('Delete this customer?')) update('customers', a => a.filter(x => x.id !== id));
+    if (confirm('Delete this customer?')) persist(a => a.filter(x => x.id !== id));
   }
   return <><Top title="Customers" subtitle="Keep customer contact and address details organized." action={canCreate ? <Button onClick={() => begin()}><Plus size={17} />Add Customer</Button> : null} />
+    {!open && problem && <p role="alert">{problem}</p>}
     <div className="panel p-4">
       <div className="relative mb-4 max-w-lg"><Search size={17} className="absolute top-3 left-3 muted" /><input value={query} onChange={e => setQuery(e.target.value)} className="field !pl-10" placeholder="Search customers by name or phone" />
       </div>
@@ -1584,14 +1620,15 @@ export function Customers({ admin, initialSearch = "" }) {
       </div>
       {!filtered.length && <Empty text="No customers match your search." />}
     </div>
-    {open && <Modal title={edit ? 'Edit Customer' : 'Add Customer'} onClose={() => setOpen(false)}>
+    {open && <Modal title={edit ? 'Edit Customer' : 'Add Customer'} onClose={() => !saving && setOpen(false)}>
+      {problem && <p role="alert" className="text-red-700">{problem}</p>}
       <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">{[['name', 'Customer Name *'], ['company', 'Company'], ['city', 'City'], ['state', 'State'], ['phone', 'Phone Number'], ['email', 'Email Address'], ['pin', 'PIN Code'], ['address', 'Address']].map(([k, label]) =>
         <div key={k} className={k === 'address' ? 'sm:col-span-2' : ''}>
           <Field title={label}><input required={k === 'name'} className="field" value={form[k] || ''} onChange={e => setForm(a => ({ ...a, [k]: e.target.value }))} /></Field>
         </div>
       )}
         <div className="sm:col-span-2 flex justify-end">
-          <Button submit={true} type="submit"><Save size={16} />Save Customer</Button>
+          <Button disabled={saving} submit={true} type="submit"><Save size={16} />{saving ? "Saving..." : "Save Customer"}</Button>
         </div>
       </form>
     </Modal>}</>;
@@ -1600,35 +1637,66 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
   const { products, update, refresh } = useStore();
   const [categories, setCategories] = useState([]);
   const [stockFilter, setStockFilter] = useState("");
-  const [typeFilter, setTypeFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState("product");
+
+  const serviceTab = typeFilter === "service";
   const isSuperAdmin = admin?.role === "superadmin";
   const canCreate = isSuperAdmin || admin?.permissions?.products?.create === true;
   const canUpdate = isSuperAdmin || admin?.permissions?.products?.update === true;
   const canDelete = isSuperAdmin || admin?.permissions?.products?.delete === true;
   const [query, setQuery] = useState(initialSearch);
   const [edit, setEdit] = useState(null);
-  const [form, setForm] = useState({ ...blankProduct });
+  const [form, setForm] = useState({ ...blankProduct, productType: "product" });
+  const serviceForm = form.productType === "service";
   const [savingProduct, setSavingProduct] = useState(false);
   const productSavePending = useRef(false);
   const [stockAtOpen, setStockAtOpen] = useState(null);
   const [open, setOpen] = useState(Boolean(quickAdd) && canCreate);
 
-  const filtered = products.filter((product) =>
-    (!stockFilter || inventoryStatus(product) === stockFilter) && (!typeFilter || (isServiceProduct(product) ? "service" : "product") === typeFilter) && [product.number, product.name, product.category, product.unit, ...sellingOptions(product).map(unit => unitLabel(unit)), product.sku, product.barcode, product.brand, product.model, storedHsn(product)]
-      .join(' ').toLowerCase().includes(query.toLowerCase())
-  );
+const filtered = products.filter(product =>
+  (isServiceProduct(product) ? "service" : "product") === typeFilter &&
+  (serviceTab || !stockFilter || inventoryStatus(product) === stockFilter) &&
+  [
+    product.number,
+    product.name,
+    product.category,
+    product.sku,
+    product.barcode,
+    product.brand,
+    product.model,
+  ]
+    .join(" ")
+    .toLowerCase()
+    .includes(query.toLowerCase())
+);
 
   function begin(product) {
-    setEdit(product?.id || null);
-    setStockAtOpen(product?.stock ?? null);
-    setForm(
-      product
-        ? { ...blankProduct, ...product, salePrice: product.salePrice ?? '', stock: product.stock ?? '',
-          hsnSac: storedHsn(product), ...unitSnapshot(product) }
-        : { ...blankProduct }
-    );
-    setOpen(true);
-  }
+  setEdit(product?.id || null);
+  setStockAtOpen(product?.stock ?? null);
+
+  setForm(
+    product
+      ? {
+          ...blankProduct,
+          ...product,
+          productType: isServiceProduct(product)
+            ? "service"
+            : "product",
+          salePrice: product.salePrice ?? "",
+          ...(isServiceProduct(product) ? { price: productInvoiceRate(product) } : {}),
+          stock: product.stock ?? "",
+          hsnSac: storedHsn(product),
+          ...unitSnapshot(product),
+        }
+      : {
+          ...blankProduct,
+          productType: typeFilter,
+          category: serviceTab ? "Services" : "CCTV Cameras",
+        }
+  );
+
+  setOpen(true);
+}
 
   async function save(event) {
     event.preventDefault();
@@ -1656,9 +1724,12 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
     if (purchasePrice !== null && (!Number.isFinite(purchasePrice) || purchasePrice < 0)) {
       return alert('Purchase Price must be a valid, non-negative amount.');
     }
-    const hasSalePrice = form.salePrice !== '' && form.salePrice !== null && form.salePrice !== undefined;
+    const hasSalePrice = !serviceForm && form.salePrice !== '' && form.salePrice !== null && form.salePrice !== undefined;
     const salePrice = hasSalePrice ? Number(form.salePrice) : null;
-    const stock = form.stock === "" ? null : Number(form.stock);
+    const stock = form.stock === "" || form.stock == null ? null : Number(form.stock);
+    if (serviceForm && (form.inventory || stock !== null)) {
+      return alert("Review inventory and stock before converting this item to a service.");
+    }
     try {
       validateHsn(form.hsnSac);
       validateUnit(form);
@@ -1703,7 +1774,11 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
       if (saved && quickAdd) {
         await refresh();
         quickAdd.select(saved);
-      } else if (saved) setOpen(false);
+      } else if (saved) {
+        setTypeFilter(form.productType);
+        setStockFilter("");
+        setOpen(false);
+      }
     } finally {
       productSavePending.current = false;
       setSavingProduct(false);
@@ -1716,27 +1791,42 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
     }
   }
 
-  const fields = [
-    ['number', 'Product Number *'],
-    ['name', 'Product Name *'],
-    ['sku', 'SKU'],
-    ['barcode', 'Barcode'],
-    ['brand', 'Brand'],
-    ['model', 'Model'],
-    ['price', 'Unit Rate (₹)'],
-    ...(isSuperAdmin ? [['purchasePrice', 'Purchase Price / Cost (INR)']] : []),
-    ['salePrice', 'Sale Price (₹)'],
-    ['hsnSac', 'HSN/SAC'],
-    ...(!form.inventory && !edit ? [['stock', 'Available Stock']] : []),
-  ];
-
+const fields = serviceForm
+  ? [
+      ["number", "Service Number *"],
+      ["name", "Service Name *"],
+      ["price", "Service Charge (₹)"],
+    ]
+  : [
+      ["number", "Product Number *"],
+      ["name", "Product Name *"],
+      ["sku", "SKU"],
+      ["barcode", "Barcode"],
+      ["brand", "Brand"],
+      ["model", "Model"],
+      ["price", "Unit Rate (₹)"],
+      ...(isSuperAdmin
+        ? [["purchasePrice", "Purchase Price (₹)"]]
+        : []),
+      ["salePrice", "Sale Price (₹)"],
+      ...(!form.inventory && !edit
+        ? [["stock", "Available Stock"]]
+        : []),
+    ];
   return (
     <>
       <div className={quickAdd ? "hidden" : undefined}>
       <Top
         title="Products & Services"
         subtitle="Manage product numbers, unit rates, sale prices and stock."
-        action={canCreate ? <Button onClick={() => begin()}><Plus size={17} /> Add Product</Button> : null}
+        action={
+  canCreate ? (
+    <Button onClick={() => begin()}>
+      <Plus size={17} />
+      {serviceTab ? "Add Service" : "Add Product"}
+    </Button>
+  ) : null
+}
       />
 
       <InventoryActions admin={admin} products={products} refresh={refresh} categories={categories} setCategories={setCategories} />
@@ -1750,113 +1840,212 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
         }, 0))}</strong><p className="text-xs text-slate-500">Tracked stock with known cost</p></div>}
       </div>
       <div className="panel p-4">
-        <label className="mb-3 block max-w-xs">Type<select className="field" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}><option value="">All</option><option value="product">Product</option><option value="service">Service</option></select></label>
-        <label className="mb-3 block max-w-xs">Stock status<select className="field" value={stockFilter} onChange={(event) => setStockFilter(event.target.value)}>
-          <option value="">All</option>{["In stock", "Low stock", "Out of stock", "Not tracked"].map(status => <option key={status}>{status}</option>)}
-        </select></label>
+        <div className="mb-4 flex gap-2 border-b border-slate-200">
+  {["product", "service"].map(type => (
+    <button
+      key={type}
+      type="button"
+      onClick={() => {
+        setTypeFilter(type);
+        setStockFilter("");
+        setQuery("");
+      }}
+      className={`px-6 py-3 text-sm font-semibold border-b-2 ${
+        typeFilter === type
+          ? "border-blue-700 text-blue-700"
+          : "border-transparent text-slate-500 hover:text-blue-700"
+      }`}
+    >
+      {type === "product" ? "Products" : "Services"}
+    </button>
+  ))}
+</div>
+        {!serviceTab && (
+  <label className="mb-3 block max-w-xs">
+    Stock Status
+    <select
+      className="field"
+      value={stockFilter}
+      onChange={event => setStockFilter(event.target.value)}
+    >
+      <option value="">All</option>
+      {[
+        "In stock",
+        "Low stock",
+        "Out of stock",
+        "Not tracked",
+      ].map(status => (
+        <option key={status}>{status}</option>
+      ))}
+    </select>
+  </label>
+)}
         <div className="relative mb-4 max-w-lg">
           <Search size={17} className="absolute left-3 top-3 muted" />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="field !pl-10"
-            placeholder="Search name, number, category or unit"
+            placeholder={serviceTab ? "Search service name, number or category" : "Search product name, number, category or unit"}
           />
         </div>
 
         <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                {[
-                  'Product No.',
-                  'Product / Service',
-                  'Category',
-                  'HSN/SAC',
-                  'Base Unit',
-                  'Purchase Unit',
-                  'Selling Units',
-                  'Unit Rate',
-                  ...(isSuperAdmin ? ['Purchase Price'] : []),
-                  'Sale Price',
-                  'Stock',
-                  'Actions',
-                ].map((heading) => <th key={heading}>{heading}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((product) => (
-                <tr key={product.id}>
-                  <td className="font-bold text-[#174c94]">{product.number}</td>
-                  <td className="font-semibold">{product.name}</td>
-                    <td>{product.category}</td>
-                  <td>{storedHsn(product) || '—'}</td>
-                  <td>{unitLabel(product)}</td>
-                  <td>{unitLabel(product.inventory?.purchase || product)}</td>
-                  <td>{sellingOptions(product).map(option => unitLabel(option)).join(", ") || unitLabel(product)}</td>
-                  <td>{currency(productInvoiceRate(product))}</td>
-                  {isSuperAdmin && <td>{productPurchasePrice(product) === null ? 'Not set' : currency(productPurchasePrice(product))}</td>}
-                  <td className="font-bold text-[#174c94]">
-                    {product.salePrice !== undefined &&
-                     product.salePrice !== null &&
-                     product.salePrice !== ''
-                      ? currency(Number(product.salePrice))
-                      : '—'}
-                  </td>
-                    <td className={productStockWarning(product) ? 'font-bold text-red-700' : ''}>
-                    {isServiceProduct(product) ? "—" : product.stock ?? "—"}
-                    <span className="ml-2 text-[11px]">{inventoryStatus(product)}</span>
-                  </td>
-                  <td>
-                    <div className="flex gap-2">
-                      {canUpdate && <button
-                        type="button"
-                        title="Edit product"
-                        aria-label={`Edit ${product.name}`}
-                        className="btn btn-outline !p-2"
-                        onClick={() => begin(product)}
-                      >
-                        <Edit2 size={15} />
-                      </button>}
-                      {canDelete && <button
-                        type="button"
-                        title="Delete product"
-                        aria-label={`Delete ${product.name}`}
-                        className="btn btn-danger !p-2"
-                        onClick={() => remove(product.id)}
-                      >
-                        <Trash2 size={15} />
-                      </button>}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {!filtered.length && <Empty text="No products match your search." />}
+  <table className="data-table">
+    <thead>
+      <tr>
+        {(serviceTab
+          ? [
+              "Service No.",
+              "Service Name",
+              "Category",
+              "Service Charge",
+              "Actions",
+            ]
+          : [
+              "Product No.",
+              "Product Name",
+              "Category",
+              "Base Unit",
+              "Purchase Unit",
+              "Selling Units",
+              ...(isSuperAdmin ? ["Purchase Price"] : []),
+              "Sale Price",
+              "Stock",
+              "Actions",
+            ]
+        ).map(heading => (
+          <th key={heading}>{heading}</th>
+        ))}
+      </tr>
+    </thead>
+
+    <tbody>
+      {filtered.map(product => (
+        <tr key={product.id}>
+          <td className="font-bold text-[#174c94]">
+            {product.number}
+          </td>
+
+          <td className="font-semibold">
+            {product.name}
+          </td>
+
+          <td>{product.category}</td>
+
+          {!serviceTab && (
+            <>
+              <td>{unitLabel(product)}</td>
+
+              <td>
+                {unitLabel(product.inventory?.purchase || product)}
+              </td>
+
+              <td>
+                {sellingOptions(product)
+                  .map(option => unitLabel(option))
+                  .join(", ") || unitLabel(product)}
+              </td>
+
+              {isSuperAdmin && (
+                <td>
+                  {productPurchasePrice(product) === null
+                    ? "Not set"
+                    : currency(productPurchasePrice(product))}
+                </td>
+              )}
+            </>
+          )}
+
+          <td className="font-bold text-[#174c94]">
+            {currency(productInvoiceRate(product))}
+          </td>
+
+          {!serviceTab && (
+            <td>
+              {product.stock ?? "—"}
+              <span className="ml-2 text-[11px]">
+                {inventoryStatus(product)}
+              </span>
+            </td>
+          )}
+
+          <td>
+            <div className="flex gap-2">
+              {canUpdate && (
+                <button
+                  type="button"
+                  title="Edit"
+                  className="btn btn-outline !p-2"
+                  onClick={() => begin(product)}
+                >
+                  <Edit2 size={15} />
+                </button>
+              )}
+
+              {canDelete && (
+                <button
+                  type="button"
+                  title="Delete"
+                  className="btn btn-danger !p-2"
+                  onClick={() => remove(product.id)}
+                >
+                  <Trash2 size={15} />
+                </button>
+              )}
+            </div>
+          </td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>
+        {!filtered.length && <Empty text={serviceTab ? "No services match your search." : "No products match your search."} />}
       </div>
       </div>
 
       {open && (
-        <Modal title={edit ? 'Edit Product' : 'Add Product'} onClose={quickAdd ? quickAdd.close : () => setOpen(false)}>
+  <Modal
+    title={`${edit ? "Edit" : "Add"} ${serviceForm ? "Service" : "Product"}`}
+    onClose={quickAdd ? quickAdd.close : () => setOpen(false)}
+  >
           <form onSubmit={save} className="grid gap-4 sm:grid-cols-2">
             <label className="text-sm">Category
               <input className="field" list="inventory-category-options" value={form.category} onChange={(event) => setForm(previous => ({ ...previous, category: event.target.value }))} />
               <datalist id="inventory-category-options">{categories.filter(category => category.active).map(category => <option key={category.id} value={category.name} />)}</datalist>
             </label>
             <label className="text-sm">Product type<select className="field" value={form.productType || ""} onChange={(event) => setForm(previous => ({ ...previous, productType: event.target.value }))}>
-              <option value="">Use legacy category</option><option value="product">Product</option><option value="service">Service</option>
+              <option value="product">Product</option><option value="service">Service</option>
             </select></label>
-            <InventoryControls form={form} setForm={setForm} editing={Boolean(edit)} canViewCost={isSuperAdmin} />
-            <Field title={form.inventory ? "Base Inventory Unit" : "Unit"}><BillingUnitFields value={form} onChange={(fields) => setForm((previous) => ({ ...previous, ...fields }))} /></Field>
+            {!serviceForm && (
+  <>
+    <InventoryControls
+      form={form}
+      setForm={setForm}
+      editing={Boolean(edit)}
+      canViewCost={isSuperAdmin}
+    />
+
+    <Field title={form.inventory ? "Base Inventory Unit" : "Unit"}>
+      <BillingUnitFields
+        value={form}
+        onChange={fields =>
+          setForm(previous => ({
+            ...previous,
+            ...fields,
+          }))
+        }
+      />
+    </Field>
+  </>
+)}
             {fields.map(([key, label]) => {
               const numeric = ['price', 'purchasePrice', 'salePrice', 'stock'].includes(key);
               return (
                 <div key={key}>
                   <Field title={label}>
                     <input
-                      required={['number', 'name'].includes(key)}
+                      required={['number', 'name', 'price'].includes(key)}
                       className="field"
                       type={numeric ? 'number' : 'text'}
                       min={numeric ? 0 : undefined}
@@ -1875,10 +2064,22 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
               );
             })}
             <div className="flex justify-end sm:col-span-2">
-              <button type="submit" className="btn btn-primary" disabled={savingProduct}>
-                <Save size={16} /> {savingProduct ? "Saving?" : edit ? "Save Changes" : "Save Product"}
-              </button>
-            </div>
+  <button
+    type="submit"
+    className="btn btn-primary"
+    disabled={savingProduct}
+  >
+    <Save size={16} />
+
+    {savingProduct
+      ? "Saving..."
+      : edit
+        ? "Save Changes"
+        : serviceForm
+          ? "Save Service"
+          : "Save Product"}
+  </button>
+</div>
           </form>
         </Modal>
       )}
@@ -1891,12 +2092,13 @@ export function Payments({ view, admin }) {
   const isSuperAdmin = admin?.role === "superadmin";
   const canUpdate = isSuperAdmin || admin?.permissions?.payments?.update === true;
   const [method, setMethod] = useState('UPI');
-  const pending = invoices.filter(x => x.status !== 'Paid'), paid = invoices.filter(x => x.status === 'Paid');
+  const { pending, paid, collected, outstanding } = financialSummary(invoices);
   function mark(id) {
+    if (!BILLING_PAYMENT_METHODS.includes(method)) return;
     update('invoices', a => a.map(x => x.id === id ? { ...x, status: 'Paid', method } : x));
   }
   return <><Top title="Payments" subtitle="Track paid and outstanding customer invoices." />
-    <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Collected" value={currency(paid.reduce((s, x) => s + x.total, 0))} Icon={Wallet} /><Metric label="Outstanding" value={currency(pending.reduce((s, x) => s + x.total, 0))} Icon={Receipt} /><Metric label="Paid Invoices" value={paid.length} Icon={FileText} />
+    <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Collected" value={currency(collected)} Icon={Wallet} /><Metric label="Outstanding" value={currency(outstanding)} Icon={Receipt} /><Metric label="Paid Invoices" value={paid.length} Icon={FileText} />
     </div>
     <div className="panel p-5">
       <div className="flex flex-wrap gap-3 justify-between items-center mb-4">
@@ -1953,9 +2155,8 @@ function Metric({ label, value, Icon }) {
   );
 }
 export function Reports({ admin }) {
-  const { invoices, products, customers } = useStore();
-  const paid = invoices.filter(x => x.status === 'Paid'), pending = invoices.filter(x => x.status === 'Pending');
-  const methods = ['Cash', 'UPI', 'Bank Transfer', 'Others'];
+  const { invoices, products, customers, customerCount, productCount } = useStore();
+  const { paid, pending, collected, outstanding, billed, methods, review } = financialSummary(invoices);
   function exportCSV() {
     const rows = [['Invoice Number', 'Customer', 'Date', 'Total', 'Status', 'Payment Method'], ...invoices.map(x => [x.id, x.customerName, x.date, x.total, x.status, x.method])];
     const csv = rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
@@ -1968,12 +2169,15 @@ export function Reports({ admin }) {
   }
   const canExport = admin?.role === "superadmin" || admin?.permissions?.reports?.export === true;
   return <><Top title="Reports & Analytics" subtitle="Review revenue, outstanding amounts and invoice activity." action={canExport && <Button onClick={exportCSV}><Download size={16} />Export CSV</Button>} />
-    <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Total Invoiced" value={currency(invoices.reduce((s, x) => s + x.total, 0))} Icon={Receipt} /><Metric label="Paid Revenue" value={currency(paid.reduce((s, x) => s + x.total, 0))} Icon={Wallet} /><Metric label="Outstanding" value={currency(pending.reduce((s, x) => s + x.total, 0))} Icon={ChartNoAxesCombined} />
+    <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Total Invoiced" value={currency(billed)} Icon={Receipt} /><Metric label="Paid Revenue" value={currency(collected)} Icon={Wallet} /><Metric label="Outstanding" value={currency(outstanding)} Icon={ChartNoAxesCombined} />
     </div>
     <div className="grid lg:grid-cols-2 gap-5"><SalesGraph />
       <div className="panel p-6">
         <h2 className="card-heading mb-5">Business Summary</h2>
-        <div className="space-y-5 text-sm">{[['Total Customers', customers.length], ['Product Catalog', products.length], ['Total Invoices', invoices.length], ['Paid Invoices', paid.length], ['Pending Invoices', pending.length], ...methods.map(m => [`${m} payments`, paid.filter(i => i.method === m).length])].map(([label, v]) =>
+        {!!review.length && <details><summary>Reconcile historical records ({review.length})</summary>
+          <p>Check cancellations and unclear amounts or methods. Refunds are not inferred.</p>{review.join(', ')}
+        </details>}
+        <div className="space-y-5 text-sm">{[['Total Customers', customerCount ?? customers.length], ['Product Catalog', productCount ?? products.length], ['Total Invoices', invoices.length], ['Paid Invoices', paid.length], ['Pending Invoices', pending.length], ...methods.map(m => [m.name + " payments", m.count + " / " + currency(m.value)])].map(([label, v]) =>
           <div key={label} className="flex justify-between border-b pb-3">
             <span className="muted">{label}</span>
             <strong>{v}</strong>
@@ -1985,7 +2189,10 @@ export function Reports({ admin }) {
   </>;
 }
 export function Settings({ admin }) {
-  const { settings, update, reset } = useStore();
+  const { settings, update } = useStore();
+  const [saving, setSaving] = useState(false);
+  const busy = useRef(false);
+  const dirty = useRef(false);
   const isSuperAdmin = admin?.role === "superadmin";
   const canUpdate = isSuperAdmin || admin?.permissions?.settings?.update === true;
   const [form, setForm] = useState(() => {
@@ -1996,10 +2203,11 @@ export function Settings({ admin }) {
 
   useEffect(() => {
     const { gstin: _legacyGstin, ...cleanSettings } = settings || {};
-    setForm(cleanSettings);
+    if (!dirty.current) setForm(cleanSettings);
   }, [settings]);
 
   const setField = (key, value) => {
+    dirty.current = true;
     setMessage('');
     setForm((previous) => ({ ...previous, [key]: value }));
   };
@@ -2013,8 +2221,9 @@ export function Settings({ admin }) {
     ['bankUpiId', 'UPI ID (optional)', 'e.g. business@upi'],
   ];
 
-  function save(event) {
+  async function save(event) {
     event.preventDefault();
+    if (busy.current || !canUpdate) return;
 
     const bankAccountNumber = String(form.bankAccountNumber || '').trim();
     const bankIfsc = String(form.bankIfsc || '').replace(/\s+/g, '').toUpperCase();
@@ -2043,12 +2252,19 @@ export function Settings({ admin }) {
     };
 
     try {
-      update('settings', nextSettings);
+      busy.current = true;
+      setSaving(true);
+      setMessage('');
+      if (!await update('settings', nextSettings, { throwOnError: true })) throw new Error('Save unavailable. Try again.');
+      dirty.current = false;
       setForm(nextSettings);
       setMessage('Business settings and default bank details saved successfully.');
     } catch (error) {
       console.error('Unable to save business settings:', error);
-      setMessage('Unable to save settings. Please check browser storage and try again.');
+      setMessage('Unable to save settings. ' + error.message + ' Please retry.');
+    } finally {
+      busy.current = false;
+      setSaving(false);
     }
   }
 
@@ -2060,7 +2276,7 @@ export function Settings({ admin }) {
       />
 
       <form onSubmit={save} className="max-w-4xl space-y-5">
-        <fieldset disabled={!canUpdate} className="contents">
+        <fieldset disabled={!canUpdate || saving} className="contents">
         <section className="panel p-5 sm:p-6">
           <h2 className="card-heading mb-1">Business Information</h2>
           <p className="muted mb-5 text-xs">Used on your invoice header and seller details.</p>
@@ -2162,35 +2378,21 @@ export function Settings({ admin }) {
 
         {canUpdate && <div className="flex flex-wrap gap-3">
           <button type="submit" className="btn btn-primary">
-            <Save size={16} /> Save Business & Bank Details
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger"
-            onClick={() => {
-              if (window.confirm('Reset ALL locally saved invoices, customers, products, bank details and settings to demo data?')) {
-                reset();
-                setMessage('');
-              }
-            }}
-          >
-            <RotateCcw size={16} /> Reset Data
+            <Save size={16} /> {saving ? "Saving..." : "Save Business & Bank Details"}
           </button>
         </div>}
         </fieldset>
       </form>
 
       <p className="muted mt-5 max-w-3xl text-xs leading-6">
-        Bank details are saved in this browser's localStorage, like the rest of the current
-        billing data. They remain after refresh or logout, but they will not automatically
-        appear on other devices and can be lost if browser data is cleared. For truly
-        permanent, shared storage and backups, connect the app to a database.
+        Confirmed business and bank settings are shared through the billing database.
       </p>
     </>
   );
 }
 
 function Modal({ title, onClose, children }) {
+  
   return (
     <div
       className="fixed inset-0 bg-[#10261c]/55 z-50 flex items-center justify-center p-4"

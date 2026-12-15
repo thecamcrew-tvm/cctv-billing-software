@@ -1,7 +1,0 @@
-﻿{
-  "name": "CAM Crew Billing",
-  "version": "1.0.0",
-  "status": "phase-3-in-progress",
-  "build_verified": false,
-  "next_task": "Verify Sub-Admin default permissions and preserve Super Admin access"
-}

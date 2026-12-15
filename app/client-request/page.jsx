@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import PublicHeader, { TrackRequestButton } from "@/components/PublicHeader";
 import Link from "next/link";
 import {
-  ArrowLeft,
   ArrowRight,
   BadgeCheck,
   CheckCircle2,
@@ -17,7 +17,6 @@ import {
   ImagePlus,
   X,
   Phone,
-  ShieldCheck,
 } from "lucide-react";
 import styles from "./request.module.css";
 
@@ -300,14 +299,7 @@ export default function ClientRequestPage() {
 
   return (
     <div className={styles.page}>
-      <header className={styles.header}>
-        <div className={styles.container}>
-          <Link className={styles.brand} href="/"><span className={styles.logo}><ShieldCheck size={23}/></span><span><b>The Cam Crew_TVM</b><small>Automation & Security Surveillance</small></span></Link>
-          <div className={styles.headerActions}>
-            <Link href="/" className={styles.backLink}><ArrowLeft size={17}/> Home</Link>
-            </div>
-        </div>
-      </header>
+      <PublicHeader />
 
       <main className={styles.container}>
         <div className={styles.breadcrumb}><Link href="/">Home</Link><span>/</span><strong>Service Request</strong></div>
@@ -322,6 +314,7 @@ export default function ClientRequestPage() {
               <div><span><MapPin size={20}/></span><div><b>Local service</b><small>Pothencode & Vizhinjam, Trivandrum.</small></div></div>
             </div>
             <div className={styles.callBox}><Phone size={22}/><div><small>Prefer to speak with us?</small><a href="tel:+918891177768">8891177768 <ArrowRight size={15}/></a></div></div>
+            <TrackRequestButton className={styles.trackRequest} />
           </aside>
 
           <section className={styles.formCard} aria-label="Client service request form">
@@ -332,6 +325,7 @@ export default function ClientRequestPage() {
                 <p>Thank you for contacting The Cam Crew_TVM. Our team can now review your request and contact you using the details you provided.</p>
                 <div className={styles.reference}><small>YOUR REQUEST REFERENCE</small><strong>{reference}</strong></div>
                 <div className={styles.successActions}>
+                  <TrackRequestButton className={styles.trackRequest} />
                   <button type="button" onClick={() => setReference("")} className={styles.submitButton}>Submit another request <ArrowRight size={18}/></button>
                   <Link className={styles.textButton} href="/">Back to Home</Link>
                 </div>

@@ -27,7 +27,7 @@ export async function GET(request) {
         id: doc.id,
         actorName: data.actorName || "Admin",
         actorEmail: data.actorEmail || "",
-        actorRole: normalizeStoredAdminRole(data.actorRole),
+        actorRole: data.actorRole === "system" ? "system" : normalizeStoredAdminRole(data.actorRole),
         action: data.action || "activity",
         module: data.module || "system",
         targetId: data.targetId || "",

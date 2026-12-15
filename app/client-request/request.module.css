@@ -390,3 +390,4 @@
   .cameraSwitchButton, .cameraCaptureButton { width: 100%; }
   .cameraStage { min-height: 220px; }
 }
+.trackRequest { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }

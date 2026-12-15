@@ -147,179 +147,103 @@
   background: #0c3a6c;
 }
 
-/* ----------------- DARK HERO ----------------- */
+/* Public home hero */
 .hero {
+  display: flow-root;
   position: relative;
-  min-height: 713px;
-  background: #061d39;
   isolation: isolate;
-  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 50% 38%, #2563eb26, transparent 56%),
+    linear-gradient(180deg, var(--night), #0c1935 75%, var(--night));
 }
-
-.heroPhoto {
-  position: absolute;
-  inset: 0 0 0 40%;
-  z-index: -2;
-  background-image: url("/camcrew-hero.jpg");
-  background-position: center right;
-  background-size: cover;
-  background-repeat: no-repeat;
-}
-
-.heroShade {
+.hero::before {
+  content: "";
   position: absolute;
   inset: 0;
   z-index: -1;
+  pointer-events: none;
   background:
-    linear-gradient(0deg, rgba(3, 25, 49, 0.72) 0%, transparent 23%),
-    linear-gradient(90deg,
-      #031b36 0%,
-      rgba(3, 27, 54, .98) 25%,
-      rgba(3, 27, 54, .92) 36%,
-      rgba(3, 27, 54, .61) 49%,
-      rgba(3, 27, 54, .18) 65%,
-      rgba(3, 27, 54, .02) 83%);
+    linear-gradient(to right, #60a5fa10 1px, transparent 1px),
+    linear-gradient(to bottom, #60a5fa10 1px, transparent 1px);
+  background-size: clamp(40px, 5vw, 76px) clamp(40px, 5vw, 76px);
+  background-position: center;
+  mask-image: linear-gradient(180deg, #0005, black 38%, transparent 94%);
 }
-
 .heroContent {
-  position: relative;
-  width: min(100%, 1760px);
-  padding: 49px clamp(24px, 5vw, 86px) 182px;
-  margin: 0 auto;
-  color: #ffffff;
+  width: min(100%, 1180px);
+  margin: auto;
+  padding: clamp(48px, 6.4vw, 112px) 4% clamp(36px, 5.6vw, 96px);
+  color: var(--ice);
+  text-align: center;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
-
 .eyebrow {
-  display: flex;
-  align-items: center;
-  gap: 23px;
-  color: #edf4ff;
-  letter-spacing: 3px;
-  font-weight: 650;
-  font-size: clamp(13px, 1.15vw, 19px);
-  margin: 0 0 22px;
+  display: inline-block;
+  padding: 8px clamp(10px, 1.3vw, 18px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--glass);
+  color: var(--sky);
+  font-size: clamp(10px, 1vw, 12px);
+  font-weight: 600;
+  letter-spacing: clamp(.8px, .18vw, 2.4px);
 }
-
-.eyebrow span {
-  font-weight: 400;
-  opacity: .8;
-}
-
 .heroTitle {
-  color: #ffffff;
-  font-weight: 850;
-  font-size: clamp(42px, 3.72vw, 65px);
-  line-height: 1.035;
-  letter-spacing: -2.15px;
-  margin: 0;
-  max-width: 755px;
+  margin: clamp(22px, 2vw, 32px) 0 0;
+  font-size: clamp(32px, 9.6vw, 88px);
+  font-weight: 700;
+  letter-spacing: -.052em;
+  line-height: 1.06;
 }
-
-.heroTitle span {
-  color: #fc222c;
-}
-
+.heroTitle span { color: var(--sky); }
 .heroDescription {
-  margin: 24px 0 27px;
-  max-width: 675px;
-  color: #e6edf7;
-  font-size: clamp(17px, 1.29vw, 22px);
-  line-height: 1.48;
-  font-weight: 400;
+  max-width: 55ch;
+  margin: clamp(18px, 2vw, 28px) auto 0;
+  color: var(--secondary);
+  font-size: clamp(16px, 1.5vw, 21px);
+  line-height: 1.55;
+  text-wrap: balance;
 }
-
 .heroButtons {
   display: flex;
-  flex-wrap: wrap;
-  gap: 26px;
-  align-items: center;
-}
-
-.requestButton,
-.heroLogin {
-  min-height: 64px;
-  border-radius: 10px;
-  display: inline-flex;
   justify-content: center;
-  align-items: center;
-  gap: 13px;
-  font-size: clamp(15px, 1.18vw, 19px);
-  font-weight: 780;
-  transition: transform 150ms ease, background-color 150ms ease;
+  gap: 14px;
+  margin: clamp(26px, 2.6vw, 40px) auto 0;
 }
-
-.requestButton:hover,
-.heroLogin:hover {
-  transform: translateY(-2px);
-}
-
-.requestButton {
-  min-width: 350px;
-  background: #f9232d;
-  color: #ffffff !important;
-  padding: 0 25px;
-}
-
-.requestButton:hover {
-  background: #de1925;
-}
-
-.requestButton svg:last-child {
-  margin-left: 4px;
-}
-
-.heroLogin {
-  min-width: 238px;
-  color: #ffffff !important;
-  border: 1.5px solid #eef4fb;
-  background: rgba(4, 27, 54, 0.64);
-  padding: 0 25px;
-}
-
-.heroLogin:hover {
-  background: rgba(15, 54, 94, 0.9);
-}
-
-.benefits {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  column-gap: 25px;
-  row-gap: 10px;
-  margin-top: 29px;
-}
-
-.benefits span {
+.heroButtons :is(a,button) {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  color: #edf3fc;
-  font-size: clamp(12px, .99vw, 16px);
-  white-space: nowrap;
-  font-weight: 650;
+  justify-content: center;
+  gap: 10px;
+  min-height: 54px;
+  min-width: 190px;
+  padding: 0 24px;
+  border-radius: 10px;
+  font-size: 16px;
+  font-weight: 600;
+  color: white;
+  transition: background-color .18s, border-color .18s;
 }
-
-.benefits svg {
-  flex-shrink: 0;
-  width: 27px;
-  height: 27px;
-  background: #fa242f;
-  border-radius: 50%;
-  padding: 5px;
-  color: #ffffff;
+.heroButtons a {
+  background: var(--blue);
+  box-shadow: 0 6px 20px #2563eb35;
 }
-
-.benefits span + span {
-  padding-left: 26px;
-  border-left: 1px solid rgba(190, 210, 238, .23);
+.heroButtons a:hover { background: var(--hover); }
+.heroButtons button {
+  border: 1px solid var(--line);
+  background: var(--glass);
+}
+.heroButtons button:hover { background: var(--navy); border-color: var(--sky); }
+.heroButtons :focus-visible { outline: 3px solid var(--sky); outline-offset: 4px; }
+@media (max-width: 500px) {
+  .heroButtons { flex-direction: column; gap: 12px; }
+  .heroContent { padding-bottom: 16px; }
 }
 
 /* -------------- FLOATING SERVICES PANEL -------------- */
 .servicePanel {
-  position: absolute;
-  bottom: 36px;
-  left: 2.45%;
-  right: 2.45%;
+  position: relative;
+  margin: 0 2.45% 36px;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   min-height: 112px;
@@ -1216,21 +1140,12 @@
   .serviceIcon { width: 32px; }
   .serviceCopy strong { font-size: 12px; }
   .serviceCopy span { font-size: 11px; }
-  .benefits { column-gap: 9px; }
-  .benefits span + span { padding-left: 13px; }
 }
 
 @media (max-width: 1020px) {
   .headerInner { height: auto; min-height: 95px; padding-block: 16px; flex-wrap: wrap; }
   .brand { border-right: 0; flex: 1; }
   .nav { order: 3; flex-basis: 100%; gap: 21px; justify-content: center; }
-  .hero { min-height: 730px; }
-  .heroPhoto { left: 25%; }
-  .heroShade {
-    background: linear-gradient(90deg, #031b36 0%, rgba(3,27,54,.97) 24%, rgba(3,27,54,.72) 59%, rgba(3,27,54,.18) 100%);
-  }
-  .heroContent { padding-top: 60px; }
-  .heroTitle { font-size: clamp(42px, 5vw, 56px); }
   .servicePanel { grid-template-columns: repeat(3, 1fr); gap: 12px 0; }
   .serviceItem { justify-content: flex-start; padding: 6px 16px; }
   .serviceItem:nth-child(4) { border-left: 0; }
@@ -1260,24 +1175,6 @@
   }
   .nav a { font-size: 12px; padding: 9px 4px; }
   .nav .activeLink { padding: 9px 14px; }
-  .hero { min-height: 0; overflow: hidden; }
-  .heroPhoto { inset: 0; background-position: 61% center; opacity: .65; }
-  .heroShade {
-    background: linear-gradient(90deg, rgba(3,27,54,.98) 0%, rgba(3,27,54,.88) 60%, rgba(3,27,54,.74) 100%);
-  }
-  .heroContent { padding: 42px 22px 25px; }
-  .eyebrow { font-size: 11px; letter-spacing: 1.7px; gap: 12px; margin-bottom: 20px; }
-  .heroTitle { font-size: clamp(36px, 8.4vw, 52px); letter-spacing: -1.5px; line-height: 1.08; }
-  .heroDescription { font-size: 16px; margin: 23px 0 25px; }
-  .desktopBreak { display: none; }
-  .heroButtons { gap: 12px; }
-  .requestButton, .heroLogin { min-height: 54px; font-size: 14px; }
-  .requestButton { min-width: 0; width: 100%; gap: 9px; }
-  .heroLogin { min-width: 0; padding: 0 25px; }
-  .benefits { align-items: flex-start; flex-direction: column; margin-top: 25px; gap: 13px; }
-  .benefits span { font-size: 13px; }
-  .benefits span + span { border: 0; padding: 0; }
-  .benefits svg { width: 23px; height: 23px; }
   .servicePanel { position: relative; inset: auto; margin: 23px 15px 24px; grid-template-columns: 1fr; padding: 8px 15px; border-radius: 12px; }
   .serviceItem { justify-content: flex-start; padding: 12px 6px; gap: 17px; }
   .serviceItem + .serviceItem { border-left: 0; border-top: 1px solid #e0e9f4; }
@@ -1302,10 +1199,20 @@
 }
 /* Navigation scroll offset */
 
+.request {
+  padding: clamp(36px, 5vw, 72px) 5%;
+  background: var(--night);
+  color: var(--ice);
+  text-align: center;
+}
+.request h2 { font-size: clamp(26px, 3vw, 40px); font-weight: 700; }
+
+.page :global(#home),
+.page :global(#request),
 .page :global(#services),
 .page :global(#about),
 .page :global(#contact) {
-  scroll-margin-top: 110px;
+  scroll-margin-top: 80px;
 }
 
 /* Navigation accessibility */
@@ -1354,4 +1261,8 @@
 .nav .loginButton:focus-visible {
   outline: 2px solid #d10707;
   outline-offset: 4px;
+}
+@media (max-width: 700px) {
+  .nav { flex-wrap: wrap; justify-content: center; row-gap: 4px; }
+  .nav .loginButton { min-height: 40px; padding: 9px 16px; }
 }

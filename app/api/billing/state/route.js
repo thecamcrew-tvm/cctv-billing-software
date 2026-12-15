@@ -1,3 +1,4 @@
+import { saveCustomers } from "@/lib/customerWrites";
 import { catalogueResponse, invoiceResponse } from "@/lib/inventoryVisibility";
 import { inventoryStatus } from "@/lib/inventoryUnits";
 import { saveBillingRecords } from "@/lib/billingRecordWrites";
@@ -38,8 +39,8 @@ function visibleState(state, context) {
   if (fullInvoices) invoices = state.invoices.map((item) => invoiceResponse(item, context));
   else if (dashboard || paymentView || reportView) {
     invoices = state.invoices.map((item) => ({
-      id: item.id, date: item.date, total: item.total, status: item.status,
-      customerName: item.customerName, method: item.method,
+      id: item.id, date: item.date, createdAt: item.createdAt, total: item.total, status: item.status || item.paymentDetails?.status || item.payment?.status,
+      customerName: item.customerName, method: item.method || item.paymentDetails?.method || item.payment?.method,
     }));
   } else if (invoiceCreation) invoices = state.invoices.map((item) => ({ id: item.id }));
 
@@ -57,6 +58,8 @@ function visibleState(state, context) {
 
   return {
     invoices,
+    ...(customersVisible && state.customerCount != null && { customerCount: state.customerCount }),
+    ...(productsVisible && state.productCount != null && { productCount: state.productCount }),
     customers: customersVisible
       ? (fullCustomers ? state.customers : state.customers.map((item) => ({ id: item.id })))
       : [],
@@ -84,7 +87,20 @@ export async function GET(request) {
   ]);
   if (!allowed) return json({ error: "You do not have permission to access billing data." }, 403);
   try {
-    const state = await readBillingState();
+    const can = (module, action = "view") => hasAdminPermission(context, module, action);
+    const create = can("newInvoice", "create") || can("invoices", "create");
+    const invoices = can("invoices") || can("invoices", "print");
+    const summary = can("dashboard") || can("reports");
+    const overview = can("dashboard") && request.nextUrl?.searchParams.get("view") === "overview";
+    const state = await readBillingState({
+      invoices: invoices && !overview ? true : summary || can("payments") ? ["date", "createdAt", "total", "status", "customerName", "method", "payment.method", "paymentDetails.method", "payment.status", "paymentDetails.status"] : create ? [] : false,
+      customers: overview ? "count" : can("customers") || invoices || create ? true : summary ? "count" : false,
+      products: !overview && (can("products") || create) ? true
+        : can("dashboard") && (can("inventory") || can("products"))
+          ? ["inventory.minimumStock", "stock", "productType", "category"]
+          : summary ? "count" : false,
+      settings: can("settings") || create || invoices || can("dashboard"),
+    });
     return json({ state: visibleState(state, context) });
   } catch (error) {
     console.error("Billing Firestore read failed:", error);
@@ -169,14 +185,7 @@ export async function POST(request) {
         if (section === "products") delete result.saved;
       }
     } else if (operations.length) {
-      const batch = db.batch();
-      for (const op of operations) {
-        const doc = db.collection(collectionName).doc(op.id);
-        if (op.type === "create") batch.create(doc, op.value);
-        else if (op.type === "set") batch.set(doc, op.value);
-        else batch.delete(doc);
-      }
-      await batch.commit();
+      result = await saveCustomers(db, operations);
     }
     if (operations.length) {
       const action = operations.some((op) => op.type === "delete") ? `${section}.deleted` : operations.some((op) => op.type === "set") ? `${section}.updated` : `${section}.created`;

@@ -69,6 +69,7 @@ export async function PUT(request) {
       const snapshot = await transaction.get(ref);
       const service = serviceRef ? (await transaction.get(serviceRef)).data() : null;
       if (serviceRef && (!service || service.deletingAt || service.billingInvoiceId || (draft && !serviceInvoiceEligible(service)))) return null;
+      if (draft?.customerId && !(await transaction.get(db.collection("camCrewCustomers").doc(draft.customerId))).exists) return null;
       const previous = snapshot.get("revision") ?? 0;
       if (previous !== body.revision) return null;
       const next = previous + 1;

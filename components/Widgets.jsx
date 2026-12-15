@@ -1,6 +1,8 @@
 
 "use client";
 
+import { createGraphData } from "@/lib/salesGraph";
+import { financialSummary } from "@/lib/financialSummary";
 import { useMemo, useState } from "react";
 import {
   ResponsiveContainer,
@@ -36,7 +38,7 @@ const PAYMENT_COLORS = {
   Cash: "#036640",
   UPI: "#39a85b",
   "Bank Transfer": "#e1b84e",
-  Others: "#c5c8c4",
+  Others: "#c5c8c4", Card: "#4676a4", Cheque: "#955ab2", Unspecified: "#a85529",
 };
 
 function asArray(value) {
@@ -48,116 +50,9 @@ function asAmount(value) {
   return Number.isFinite(amount) ? amount : 0;
 }
 
-function isCancelled(invoice) {
-  return ["cancelled", "canceled", "draft"].includes(
-    String(invoice?.status || "").toLowerCase()
-  );
-}
 
-function getInvoiceDate(invoice) {
-  const value = invoice?.date ?? invoice?.createdAt;
-  if (!value) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  if (typeof value?.toDate === "function") {
-    return value.toDate();
-  }
-  if (typeof value?.seconds === "number") {
-    return new Date(value.seconds * 1000);
-  }
-  if (typeof value === "number") {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date;
-  }
-  const text = String(value).trim();
-  const isoDate = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
-  if (isoDate && text.length === 10) {
-    const date = new Date(+isoDate[1], +isoDate[2] - 1, +isoDate[3]);
-    return date.getMonth() === +isoDate[2] - 1 && date.getDate() === +isoDate[3]
-      ? date
-      : null;
-  }
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
 
-function dayKey(date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
 
-function createGraphData(invoices, range) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  if (range === "1 Year") {
-    const beginning = new Date(today.getFullYear(), today.getMonth() - 11, 1);
-    const buckets = Array.from({ length: 12 }, (_, index) => {
-      const date = new Date(beginning.getFullYear(), beginning.getMonth() + index, 1);
-      return {
-        key: `${date.getFullYear()}-${date.getMonth()}`,
-        date: date.toLocaleDateString("en-IN", { month: "short" }),
-        sales: 0,
-      };
-    });
-    const byKey = new Map(buckets.map((entry) => [entry.key, entry]));
-    invoices.forEach((invoice) => {
-      if (isCancelled(invoice)) return;
-      const date = getInvoiceDate(invoice);
-      if (!date || date < beginning || date > new Date()) return;
-      const item = byKey.get(`${date.getFullYear()}-${date.getMonth()}`);
-      if (item) item.sales += asAmount(invoice.total);
-    });
-    return buckets;
-  }
-
-  // Calendar-day buckets for 7/30 days; consecutive 7-day buckets for 3 months.
-  const weekly = range === "3 Months";
-  const count = weekly ? 13 : range === "7 Days" ? 7 : 30;
-  const start = new Date(today);
-  start.setDate(start.getDate() - (weekly ? 90 : count - 1));
-  const buckets = Array.from({ length: count }, (_, index) => {
-    const date = new Date(start);
-    date.setDate(date.getDate() + (weekly ? index * 7 : index));
-    return {
-      date: weekly
-        ? date.toLocaleDateString("en-IN", { day: "numeric", month: "short" })
-        : date.toLocaleDateString("en-IN", { day: "numeric", month: "short" }),
-      sales: 0,
-      key: dayKey(date),
-    };
-  });
-  const dailyIndex = new Map(buckets.map((entry, index) => [entry.key, index]));
-  invoices.forEach((invoice) => {
-    if (isCancelled(invoice)) return;
-    const date = getInvoiceDate(invoice);
-    if (!date || date < start || date > new Date()) return;
-    let index;
-    if (weekly) {
-      const invoiceDay = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-      index = Math.floor((invoiceDay - start) / 86400000 / 7);
-    } else {
-      index = dailyIndex.get(dayKey(date));
-    }
-    if (index >= 0 && index < buckets.length) {
-      buckets[index].sales += asAmount(invoice.total);
-    }
-  });
-  return buckets;
-}
-
-function paymentCategory(method) {
-  const label = String(method || "").trim().toLowerCase();
-  if (label.includes("cash")) return "Cash";
-  if (label.includes("upi") || label.includes("gpay") || label.includes("phonepe") || label.includes("paytm")) {
-    return "UPI";
-  }
-  if (label.includes("bank") || label.includes("neft") || label.includes("imps") || label.includes("rtgs")) {
-    return "Bank Transfer";
-  }
-  return "Others";
-}
 
 export function SalesGraph({ invoices }) {
   const store = useStore();
@@ -219,21 +114,11 @@ export function PaymentAnalytics({ invoices }) {
   const store = useStore();
   const records = asArray(invoices ?? store?.invoices);
   const methods = useMemo(() => {
-    const amounts = { Cash: 0, UPI: 0, "Bank Transfer": 0, Others: 0 };
-    records.forEach((invoice) => {
-      if (String(invoice?.status || "").toLowerCase() !== "paid") return;
-      amounts[paymentCategory(invoice?.method)] += asAmount(invoice?.total);
-    });
-    const paidTotal = Object.values(amounts).reduce((sum, amount) => sum + amount, 0);
-    return {
-      paidTotal,
-      items: Object.entries(amounts).map(([name, amount]) => ({
-        name,
-        value: amount,
-        percent: paidTotal > 0 ? (amount / paidTotal) * 100 : 0,
-        color: PAYMENT_COLORS[name],
-      })),
-    };
+    const { collected: paidTotal, methods } = financialSummary(records);
+    return { paidTotal, items: methods.map(item => ({
+      ...item, color: PAYMENT_COLORS[item.name],
+      percent: paidTotal > 0 ? item.value / paidTotal * 100 : 0,
+    })) };
   }, [records]);
   const hasBreakdown = methods.paidTotal > 0;
 
@@ -279,17 +164,14 @@ export function PaymentAnalytics({ invoices }) {
   );
 }
 
-export function SummaryCards({ invoices = [], customers = [], products = [] }) {
+export function SummaryCards({ customerCount, productCount, invoices = [], customers = [], products = [] }) {
   const allInvoices = asArray(invoices);
-  const totalBilled = allInvoices.reduce(
-    (sum, invoice) => sum + (isCancelled(invoice) ? 0 : asAmount(invoice?.total)),
-    0
-  );
+  const { billed: totalBilled } = financialSummary(allInvoices);
   const cards = [
     { label: "Total Invoices", value: allInvoices.length, icon: FileText },
     { label: "Total Sales", value: totalBilled, icon: Wallet, money: true },
-    { label: "Total Customers", value: asArray(customers).length, icon: Users },
-    { label: "Total Products", value: asArray(products).length, icon: Package },
+    { label: "Total Customers", value: customerCount ?? asArray(customers).length, icon: Users },
+    { label: "Total Products", value: productCount ?? asArray(products).length, icon: Package },
   ];
 
   return (
