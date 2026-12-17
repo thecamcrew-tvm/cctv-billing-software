@@ -1,6 +1,11 @@
+import { brandingVisibility } from "@/lib/invoiceBranding";
+import { recordedPayment } from "@/lib/invoicePayment";
 import { saveCustomers } from "@/lib/customerWrites";
 import { catalogueResponse, invoiceResponse } from "@/lib/inventoryVisibility";
-import { inventoryStatus } from "@/lib/inventoryUnits";
+import { defaultSellingOption, inventoryStatus, sellingOptions } from "@/lib/inventoryUnits";
+import { configuredSellingRate, paise, unitSnapshot } from "@/lib/billingItems";
+import { spreadInvoiceDiscount } from "@/lib/smartBilling";
+import { discountLimit } from "@/components/billingDiscountLimit";
 import { saveBillingRecords } from "@/lib/billingRecordWrites";
 import { SERVICE_REQUEST_COLLECTION, serviceDraftKey, validServiceInvoiceId } from "@/lib/serviceInvoice";
 import { NextResponse } from "next/server";
@@ -39,7 +44,7 @@ function visibleState(state, context) {
   if (fullInvoices) invoices = state.invoices.map((item) => invoiceResponse(item, context));
   else if (dashboard || paymentView || reportView) {
     invoices = state.invoices.map((item) => ({
-      id: item.id, date: item.date, createdAt: item.createdAt, total: item.total, status: item.status || item.paymentDetails?.status || item.payment?.status,
+      id: item.id, paidAmount: recordedPayment(item), date: item.date, createdAt: item.createdAt, total: item.total, status: item.status || item.paymentDetails?.status || item.payment?.status,
       customerName: item.customerName, method: item.method || item.paymentDetails?.method || item.payment?.method,
     }));
   } else if (invoiceCreation) invoices = state.invoices.map((item) => ({ id: item.id }));
@@ -47,10 +52,10 @@ function visibleState(state, context) {
   let settings = {};
   if (settingsVisible) settings = state.settings;
   else if (invoiceCreation || invoicePrint) {
-    const allowed = ["company", "subtitle", "address", "phone", "email", "invoicePrefix", "notes", "bankAccountName", "bankName", "bankAccountNumber", "bankIfsc", "bankBranch", "bankUpiId"];
+    const allowed = ["invoiceBranding", "company", "subtitle", "address", "phone", "email", "invoicePrefix", "notes", "bankAccountName", "bankName", "bankAccountNumber", "bankIfsc", "bankBranch", "bankUpiId"];
     settings = Object.fromEntries(allowed.filter((key) => state.settings?.[key] !== undefined).map((key) => [key, state.settings[key]]));
   } else if (invoiceView) {
-    const allowed = ["company", "subtitle", "address", "phone", "email", "notes"];
+    const allowed = ["invoiceBranding", "company", "subtitle", "address", "phone", "email", "notes"];
     settings = Object.fromEntries(allowed.filter((key) => state.settings?.[key] !== undefined).map((key) => [key, state.settings[key]]));
   } else if (dashboard) {
     settings = { company: state.settings?.company, subtitle: state.settings?.subtitle };
@@ -93,7 +98,8 @@ export async function GET(request) {
     const summary = can("dashboard") || can("reports");
     const overview = can("dashboard") && request.nextUrl?.searchParams.get("view") === "overview";
     const state = await readBillingState({
-      invoices: invoices && !overview ? true : summary || can("payments") ? ["date", "createdAt", "total", "status", "customerName", "method", "payment.method", "paymentDetails.method", "payment.status", "paymentDetails.status"] : create ? [] : false,
+      invoices: invoices && !overview ? true : summary || can("payments") ? ["date", "createdAt", "total", "status", "customerName", "method", "payment.method", "paymentDetails.method", "payment.status", "paymentDetails.status",
+        "paidAmount", "amountPaid", "payment.paidAmount", "payment.amountPaid", "paymentDetails.paidAmount", "paymentDetails.amountPaid"] : create ? [] : false,
       customers: overview ? "count" : can("customers") || invoices || create ? true : summary ? "count" : false,
       products: !overview && (can("products") || create) ? true
         : can("dashboard") && (can("inventory") || can("products"))
@@ -116,10 +122,59 @@ export async function POST(request) {
     const section = body?.section;
     const db = getBillingDb();
 
+    // Validate requested amounts without disclosing cost-derived ceilings.
+    // The write transaction independently resolves the product and purchase cost.
+    if (section === "discountLimits") {
+      const editing = Boolean(body.invoiceId);
+      const permitted = editing ? hasAdminPermission(context, "invoices", "update")
+        : hasAnyAdminPermission(context, [["newInvoice", "create"], ["invoices", "create"]]);
+      if (!permitted) return json({ error: "Invoice permission required." }, 403);
+      if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 100) {
+        return json({ error: "Invalid discount request." }, 400);
+      }
+      let originals = [];
+      if (editing) {
+        assertValidRecordId(body.invoiceId);
+        const invoice = await db.collection(SECTION_COLLECTIONS.invoices).doc(body.invoiceId).get();
+        if (!invoice.exists) return json({ error: "Invoice unavailable." }, 404);
+        originals = invoice.get("items") || [];
+      }
+      const ids = [...new Set(body.lines.map(line => line.productId))];
+      ids.forEach(id => assertValidRecordId(id));
+      const docs = await db.getAll(...ids.map(id => db.collection(SECTION_COLLECTIONS.products).doc(id)));
+      const products = new Map(docs.map(doc => [doc.id, doc.data()]));
+      const limits = body.lines.map(line => {
+        const product = products.get(line.productId);
+        const saved = originals.find((item, i) => (item.lineId || "legacy-" + i) === line.lineId &&
+          item.productId === line.productId && (item.sellingUnitId || "") === (line.sellingUnitId || ""));
+        const option = sellingOptions(product).find(unit => unit.id === line.sellingUnitId);
+        if (!saved && (!product || (line.sellingUnitId ? !option : defaultSellingOption(product)))) return null;
+        const price = saved ? saved.price : configuredSellingRate(product, option);
+        if (price == null || Number(line.price) !== Number(price)) return null;
+        return discountLimit({ ...saved, ...unitSnapshot(saved || option || product), price, qty: line.qty,
+          sellingUnitId: line.sellingUnitId }, saved?.purchasePrice !== undefined ? null : product);
+      });
+      const remaining = limits.map((limit, i) => {
+        const discount = paise(body.lines[i].discount || 0, "Discount");
+        return !limit || limit.below ? -1 : limit.maximum - discount;
+      });
+      const shares = remaining.some(value => value < 0) ? null :
+        spreadInvoiceDiscount(body.overallPaise ?? 0, remaining);
+      return json({ limits: remaining.map((amount, index) => ({
+        valid: amount >= 0, share: shares?.[index] ?? null,
+      })) });
+    }
+
     if (section === "settings") {
       if (!hasAdminPermission(context, "settings", "update")) return json({ error: "You do not have permission to update settings." }, 403);
       assertPlainObject(body.value);
-      await db.doc(SETTINGS_DOC_PATH).set(body.value);
+      const settingsRef = db.doc(SETTINGS_DOC_PATH);
+      await db.runTransaction(async tx => {
+        const current = (await tx.get(settingsRef)).data() || {};
+        const invoiceBranding = brandingVisibility(context.role === "superadmin" && body.value.invoiceBranding
+          ? body.value : current);
+        tx.set(settingsRef, { ...body.value, invoiceBranding });
+      });
       await writeAdminAuditLog(context, { action: "settings.updated", module: "settings", details: "Updated business settings." });
       return json({ success: true });
     }
@@ -130,9 +185,10 @@ export async function POST(request) {
     if (!Array.isArray(operations) || operations.length > 100) return json({ error: "Operations must be an array of at most 100 changes." }, 400);
 
     for (const op of operations) {
-      if (!op || !["create", "set", "delete"].includes(op.type)) return json({ error: "Invalid operation." }, 400);
+      const statusChange = section === "products" && ["archive", "restore"].includes(op?.type);
+      if (!op || (!statusChange && !["create", "set", "delete"].includes(op.type))) return json({ error: "Invalid operation." }, 400);
       assertValidRecordId(op.id);
-      if (op.type !== "delete") {
+      if (!statusChange && op.type !== "delete") {
         assertPlainObject(op.value);
         if (String(op.value.id) !== op.id) return json({ error: "Record ID must match document ID." }, 400);
       }
@@ -188,7 +244,9 @@ export async function POST(request) {
       result = await saveCustomers(db, operations);
     }
     if (operations.length) {
-      const action = operations.some((op) => op.type === "delete") ? `${section}.deleted` : operations.some((op) => op.type === "set") ? `${section}.updated` : `${section}.created`;
+      const action = operations.length === 1 && ["archive", "restore"].includes(operations[0].type)
+        ? "products." + (operations[0].type === "archive" ? "archived" : "restored")
+        : operations.some((op) => op.type === "delete") ? `${section}.deleted` : operations.some((op) => op.type === "set") ? `${section}.updated` : `${section}.created`;
       const changedIds = operations.map((op) => op.id);
       const visibleIds = changedIds.slice(0, 12).join(", ");
       await writeAdminAuditLog(context, {

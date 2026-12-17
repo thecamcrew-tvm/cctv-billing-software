@@ -16,7 +16,7 @@ function allowed(admin) {
 
 function storedDraft(value) {
   if (!value || !Array.isArray(value.items) || value.items.length > 100 || JSON.stringify(value).length > 100000) return null;
-  const draft = Object.fromEntries(["customerId", "date", "terms", "dueDate", "status", "method", "notes", "overallDiscount", "overallMode"]
+  const draft = Object.fromEntries(["customerId", "date", "partialAmount", "dueDate", "status", "method", "notes", "overallDiscount", "overallMode"]
     .map((field) => [field, String(value[field] ?? "").slice(0, 4000)]));
   draft.items = value.items.filter((item) => item && typeof item === "object" && !Array.isArray(item)).map((item) =>
     Object.fromEntries(["_rowId", "productId", "number", "name", "hsnSac", "unit", "customUnit", "qty", "price", "discount", "isService", "sellingUnitId", "conversionFactor", "quantityPrecision"]

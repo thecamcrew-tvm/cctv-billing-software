@@ -36,7 +36,7 @@ export default async function BillPage({ searchParams }) {
     canEdit ? db.collection(SECTION_COLLECTIONS.customers).get() : null,
   ]);
   const settings = settingsDoc.data() || {};
-  const fields = ["company", "subtitle", "address", "phone", "email", "notes"];
+  const fields = ["invoiceBranding", "company", "subtitle", "address", "phone", "email", "notes"];
   if (canPrint || canCreate) fields.push("bankAccountName", "bankName", "bankAccountNumber", "bankIfsc", "bankBranch", "bankUpiId");
   const serializable = value => JSON.parse(JSON.stringify(value));
   return <BillClient standalone canEdit={canEdit} canPrint={canPrint} invoice={serializable(invoiceResponse(invoice, context))}

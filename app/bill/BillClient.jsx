@@ -1,5 +1,6 @@
 "use client";
 
+import { invoiceCustomerId, invoicePayment, recordedPayment } from "@/lib/invoicePayment";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -12,22 +13,22 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { QRCodeSVG } from "qrcode.react";
-import { productPurchasePrice, maxAllowedLineDiscount, lineDiscountError, isServiceProduct } from "@/components/billingDiscountLimit";
-import { configuredSellingRate, catalogSnapshot, invoiceLineAmounts, isTaxableHistory, linePaise, savedInvoiceLineAmounts, storedHsn, unitLabel, unitSnapshot, validateHsn, validateUnit } from "@/lib/billingItems";
+import InvoiceDocument from "./InvoiceDocument";
+import { bankValue, brandingVisibility } from "@/lib/invoiceBranding";
+import { useDiscountLimits } from "@/lib/useDiscountLimits";
+import { productPurchasePrice, invoiceDiscountPaise, lineDiscountError, isServiceProduct } from "@/components/billingDiscountLimit";
+import { configuredSellingRate, catalogSnapshot, invoiceLineAmounts, isTaxableHistory, linePaise, quantityAttributes, savedInvoiceLineAmounts, storedHsn, unitLabel, unitSnapshot, validateHsn, validateUnit } from "@/lib/billingItems";
 import { catalogueSaleFields, defaultSellingOption, sellingOptions } from "@/lib/inventoryUnits";
-import { quantityAttributes } from "@/components/billing/BillingUnitFields";
-import { invoiceStockDetails } from "@/lib/smartBilling";
+import { invoiceStockDetails, spreadInvoiceDiscount } from "@/lib/smartBilling";
 import { createTemporaryId } from "@/lib/browserIds";
 import { useUnsavedInvoiceChanges } from "@/lib/useUnsavedInvoiceChanges";
-import "./bill.css";
-import "./bill-split-edit.css";
+import "./invoice.css";
 
 
 const initialDetails = {
   invoiceNumber: "INV-2026-025",
   invoiceDate: "2026-10-22",
-  customerId: "26-127",
+  customerId: "",
   customerName: "Vettuthura",
   customerCompany: "",
   customerAddress: "",
@@ -41,7 +42,6 @@ const initialDetails = {
   sellerAddress: "Pothencode & Vizhinjam, Trivandrum, Kerala",
   sellerPhone: "8891177768 / 8891177851",
   sellerEmail: "tvmeservices@gmail.com",
-  terms: "Due on Receipt",
   bankAccountName: "",
   bankName: "",
   bankAccountNumber: "",
@@ -143,7 +143,7 @@ function indianNumberWords(number) {
   for (const [size, label] of units) {
     const part = Math.floor(n / size);
     if (part > 0) {
-      result.push(`${belowThousand(part)}${label ? ` ${label}` : ""}`);
+      result.push(`${part >= 1000 ? indianNumberWords(part) : belowThousand(part)}${label ? ` ${label}` : ""}`);
       n %= size;
     }
   }
@@ -160,31 +160,6 @@ function amountInWords(amount) {
   }
   return `Rupees ${indianNumberWords(rupees)}${paise ? ` and ${indianNumberWords(paise)} Paise` : ""} Only`;
 }
-
-function FieldValue({ editing, value, onChange, placeholder = "", multiline = false, type = "text", className = "" }) {
-  if (editing) {
-    const common = {
-      className: `gst-field ${className}`.trim(),
-      value: value ?? "",
-      onChange: (event) => onChange(event.target.value),
-      placeholder,
-      "aria-label": placeholder || "Invoice field",
-    };
-    return multiline ? <textarea {...common} rows={2} /> : <input {...common} type={type} />;
-  }
-  return <span className={`gst-value ${className}`.trim()}>{value || "—"}</span>;
-}
-
-function DetailRow({ label, children }) {
-  return (
-    <div className="gst-detail-row">
-      <span className="gst-detail-label">{label}</span>
-      <span className="gst-detail-separator">:</span>
-      <div className="gst-detail-content">{children}</div>
-    </div>
-  );
-}
-
 
 // The catalogue supplies a preview warning. The billing transaction checks live stock.
 function productStockWarning(product, quantity = 1) {
@@ -204,7 +179,7 @@ function ProductCatalogSearch({ products, onAdd }) {
   const matches = useMemo(() => {
     const term = query.trim().toLowerCase();
     return products
-      .filter((product) => String(product.status ?? "active").toLowerCase() !== "inactive")
+      .filter((product) => product.isActive !== false && String(product.status ?? "active").toLowerCase() !== "inactive")
       .filter((product) => !term || [
         product.number, product.productNumber, product.name,
         product.productName, product.category,
@@ -289,7 +264,6 @@ export default function BillPage({
   const embedded = !standalone && suppliedInvoice !== undefined;
   const [details, setDetails] = useState(initialDetails);
   const [lines, setLines] = useState(sampleLines);
-  const [customers, setCustomers] = useState([]);
   const [editing, setEditing] = useState(false);
   const [savingChanges, setSavingChanges] = useState(false);
   const editSavePending = useRef(false);
@@ -324,16 +298,13 @@ export default function BillPage({
     reference: "",
   });
 
-  useEffect(() => {
-    if (onReady && loadedInvoiceId && loadedInvoiceId === suppliedInvoice?.id) onReady();
-  }, [onReady, loadedInvoiceId, suppliedInvoice?.id]);
+  const [printReady, setPrintReady] = useState(false);
 
   useEffect(() => {
     if (editBackupRef.current) return;
     try {
       const stored = { customers: suppliedCustomers, settings: suppliedSettings };
       const storedCustomers = Array.isArray(stored.customers) ? stored.customers : [];
-      setCustomers(storedCustomers);
       const defaultBank = stored.settings || {};
       setDetails((old) => ({
         ...old,
@@ -348,17 +319,20 @@ export default function BillPage({
       if (standalone) standaloneOriginal.current = invoice;
       if (!invoice) return;
 
-      const customer = storedCustomers.find(
-        (person) => String(person.id) === String(invoice.customerId)
-      );
-      const snapshot = invoice.customerSnapshot || {};
+      // Only drafts may use live customer details when no saved snapshot exists.
+      const snapshot = invoice.customerSnapshot || invoice.customer;
+      const draftCustomer = draft && !snapshot
+        ? storedCustomers.find(person => String(person.id) === invoiceCustomerId(invoice))
+        : null;
+      const customerField = (key, alias) =>
+        snapshot?.[key] ?? snapshot?.[alias] ?? invoice[key] ?? draftCustomer?.[alias] ?? "";
       const savedBank = invoice.bankDetails || {};
       const billMetadata = invoice.billMetadata || {};
       const settings = stored.settings || {};
       // Keep an issued invoice's bank snapshot intact. Legacy invoices without
       // bank information inherit the default configured in Settings.
       const hasSavedBankDetails = invoice.bankDetails != null;
-      const getInvoiceBankValue = (key) => String(
+      const getInvoiceBankValue = (key) => bankValue(
         hasSavedBankDetails ? (savedBank[key] ?? '') : (settings[key] ?? '')
       );
       const hasLegacyTaxData = isTaxableHistory(invoice);
@@ -369,8 +343,8 @@ export default function BillPage({
         productId: item.productId || "", hsnSac: storedHsn(item), ...unitSnapshot(item), sellingUnitId: item.sellingUnitId, conversionFactor: item.conversionFactor, quantityPrecision: item.quantityPrecision,
         quantity: numeric(item.qty),
         rate: numeric(item.price),
-        purchasePrice: item.purchasePrice ?? null,
-        isService: Boolean(item.isService),
+        purchasePrice: item.purchasePrice ?? null, purchaseBasis: item.purchaseBasis,
+        isService: Boolean(item.isService ?? (isServiceProduct(item) || item.unit === "service")),
         discount: numeric(item.discount),
         savedAmounts: savedInvoiceLineAmounts(item, hasLegacyTaxData),
         ...(hasLegacyTaxData && Number(item.gst) > 0 ? { gst: numeric(item.gst) } : {}),
@@ -378,72 +352,58 @@ export default function BillPage({
 
       // Support the current admin store and older invoice/payment shapes.
       // A null paid amount means there was no explicit paid-amount record.
-      const invoicePayment = invoice.paymentDetails || invoice.payment || {};
-      const storedPaidAmount =
-        invoice.paidAmount ??
-        invoice.amountPaid ??
-        invoicePayment.paidAmount ??
-        invoicePayment.amountPaid ??
-        null;
-      const numericPaidAmount =
-        storedPaidAmount !== null &&
-        storedPaidAmount !== "" &&
-        Number.isFinite(Number(storedPaidAmount))
-          ? Math.max(0, round2(Number(storedPaidAmount)))
-          : null;
-
+      const legacyPayment = invoice.paymentDetails || invoice.payment || {};
       setPaymentInfo({
-        status: String(invoice.status || invoicePayment.status || "Pending"),
-        method: String(invoice.method || invoicePayment.method || ""),
-        paidAmount: numericPaidAmount,
+        status: String(invoice.status || legacyPayment.status || "Pending"),
+        method: String(invoice.method || legacyPayment.method || ""),
+        paidAmount: recordedPayment(invoice) ?? invoicePayment(invoice).paidAmount,
         reference: String(
           invoice.transactionReference ||
           invoice.paymentReference ||
-          invoicePayment.transactionReference ||
-          invoicePayment.transactionId ||
-          invoicePayment.reference ||
+          legacyPayment.transactionReference ||
+          legacyPayment.transactionId ||
+          legacyPayment.reference ||
           ""
         ),
       });
       setLoadedInvoiceId(invoice.id);
       setLegacyTaxInvoice(hasLegacyTaxData);
       setLegacyInvoiceTotal(invoice.total != null && invoice.total !== "" && Number.isFinite(Number(invoice.total)) ? Number(invoice.total) : null);
-      setSavedTaxTotal(hasLegacyTaxData ? invoice.gstTotal ?? null : null);
+      setSavedTaxTotal(hasLegacyTaxData ? invoice.gstTotal ?? invoice.taxAmount ?? null : null);
       setInvoiceAdjustment(numeric(billMetadata.adjustment));
       setLines(savedLines);
       setDetails((old) => ({
         ...old,
         invoiceNumber: invoice.id,
         invoiceDate: invoice.date ?? "",
-        customerId: String(invoice.customerId || ""),
-        customerName: snapshot.customerName ?? invoice.customerName ?? customer?.name ?? "",
-        customerCompany: snapshot.customerCompany ?? customer?.company ?? "",
-        customerAddress: snapshot.customerAddress ?? customer?.address ?? "",
-        customerCity: snapshot.customerCity ?? customer?.city ?? "Trivandrum",
-        customerState: snapshot.customerState ?? customer?.state ?? "Kerala",
-        customerPin: snapshot.customerPin ?? customer?.pin ?? "",
-        customerPhone: snapshot.customerPhone ?? customer?.phone ?? "",
-        customerEmail: snapshot.customerEmail ?? customer?.email ?? "",
+        customerId: invoiceCustomerId(invoice),
+        customerName: customerField("customerName", "name"),
+        customerCompany: customerField("customerCompany", "company"),
+        customerAddress: customerField("customerAddress", "address"),
+        customerCity: customerField("customerCity", "city"),
+        customerState: customerField("customerState", "state"),
+        customerPin: customerField("customerPin", "pin"),
+        customerPhone: customerField("customerPhone", "phone"),
+        customerEmail: customerField("customerEmail", "email"),
         sellerName: billMetadata.sellerName || settings.company || old.sellerName,
         sellerSubtitle: billMetadata.sellerSubtitle ?? (settings.subtitle || old.sellerSubtitle),
-        sellerAddress: billMetadata.sellerAddress ?? (settings.address || old.sellerAddress),
-        sellerPhone: billMetadata.sellerPhone ?? (settings.phone || old.sellerPhone),
-        sellerEmail: billMetadata.sellerEmail ?? (settings.email || old.sellerEmail),
-        terms: billMetadata.terms || old.terms,
+        sellerAddress: billMetadata.sellerAddress ?? (settings.address ?? ""),
+        sellerPhone: billMetadata.sellerPhone ?? (settings.phone ?? ""),
+        sellerEmail: billMetadata.sellerEmail ?? (settings.email ?? ""),
         bankAccountName: getInvoiceBankValue("bankAccountName"),
         bankName: getInvoiceBankValue("bankName"),
         bankAccountNumber: getInvoiceBankValue("bankAccountNumber"),
         bankIfsc: getInvoiceBankValue("bankIfsc"),
         bankBranch: getInvoiceBankValue("bankBranch"),
         bankUpiId: getInvoiceBankValue("bankUpiId"),
-        declaration: billMetadata.declaration || old.declaration,
+        declaration: billMetadata.declaration || invoice.declaration || initialDetails.declaration,
       }));
 
     } catch (error) {
       console.error("Unable to load invoice", error);
       setMessage("Invoice data could not be loaded. Check your browser storage.");
     }
-  }, [embedded, standalone, suppliedInvoice, suppliedCustomers, suppliedSettings]);
+  }, [embedded, standalone, suppliedInvoice, suppliedCustomers, suppliedSettings, draft]);
 
 
 
@@ -455,48 +415,47 @@ export default function BillPage({
     setDetails((old) => ({ ...old, [key]: value }));
   }
 
-  function chooseCustomer(id) {
-    const customer = customers.find((person) => String(person.id) === String(id));
-    if (!customer) return;
-    setDetails((old) => ({
-      ...old,
-      customerId: String(customer.id),
-      customerName: customer.name || "",
-      customerCompany: customer.company || "",
-      customerAddress: customer.address || "",
-      customerCity: customer.city || "Trivandrum",
-      customerState: customer.state || "Kerala",
-      customerPin: customer.pin || "",
-      customerPhone: customer.phone || "",
-      customerEmail: customer.email || "",
-    }));
-  }
-
   function catalogForLine(line) {
     if (line?.productId) return productCatalog.find((product) => String(product.id) === line.productId);
     const code = String(line?.productNumber ?? "").trim().toLowerCase();
     return productCatalog.find((product) => String(product.number ?? product.productNumber ?? product.code ?? "").trim().toLowerCase() === code);
   }
 
+  const requestedTotal = totalDiscountDraft?.requestedPaise;
+  const limits = useDiscountLimits(editing ? lines : [], productCatalog, editing ? loadedInvoiceId : undefined, requestedTotal);
+  const restricted = limits.some(limit => limit.restricted) || productCatalog.some(product => product.costRestricted);
+  const checking = limits.some(limit => limit.pending);
+  useEffect(() => {
+    if (!editing || !requestedTotal || checking || !restricted) return;
+    const shares = limits.map(limit => limit.share ?? 0);
+    if (shares.reduce((sum, share) => sum + share, 0) !== requestedTotal) {
+      setDiscountError("The requested discount is not permitted.");
+      return;
+    }
+    setLines(previous => previous.map((line, index) => ({ ...line, discount: shares[index] / 100 })));
+    setLineDiscountDrafts({});
+    setTotalDiscountDraft(previous => ({ ...previous, requestedPaise: undefined }));
+    setDiscountError("");
+  }, [editing, requestedTotal, checking, restricted, limits]);
+  const limitById = new Map(lines.map((line, index) => [line.id, limits[index]]));
   function maxLineDiscount(line) {
-    const product = catalogForLine(line);
-    return maxAllowedLineDiscount(line, line.sellingUnitId && !product?.costRestricted ? null : product);
+    return (limitById.get(line.id)?.maximum ?? 0) / 100;
   }
+  function discountProblem(line) {
+    const original = backup?.lines.find(item => item.id === line.id);
+    if (line.savedAmounts && original && Number(line.quantity) === Number(original.quantity) &&
+        Number(line.discount) === Number(original.discount)) return null;
+    const limit = limitById.get(line.id);
+    if (limit?.pending && Number(line.discount)) return "Checking discount limit...";
+    return lineDiscountError(line, null, limit);
+  }
+  const invalidDiscount = editing && (checking || requestedTotal || discountError || lines.some(line => discountProblem(line) || lineDiscountDrafts[line.id]?.error));
 
   function updateLine(id, field, value) {
     const line = lines.find((entry) => entry.id === id);
     if (!line) return;
     const next = { ...line, [field]: value };
-    const maximum = maxLineDiscount(next);
-    if (field === "discount" && Number(value) > maximum) {
-      next.discount = maximum;
-      setMessage(`Maximum discount for ${line.description} is ₹${money(maximum)}; selling price cannot fall below purchase price.`);
-    } else if (field === "quantity" && Number(next.discount) > maximum) {
-      next.discount = maximum;
-      setMessage(`Discount adjusted to ₹${money(maximum)} following the quantity or rate change.`);
-    } else {
-      setMessage("");
-    }
+    setMessage("");
     setLines((old) => old.map((entry) => entry.id === id ? next : entry));
     // Quantity changes can change the gross amount and therefore the percentage.
     setLineDiscountDrafts((previous) => {
@@ -539,7 +498,6 @@ export default function BillPage({
         description,
         productId: String(product.id), hsnSac: storedHsn(product), ...unitSnapshot(product),
         quantity: 1,
-        rate,
         purchasePrice: productPurchasePrice(product),
         isService: isServiceProduct(product),
         ...configured, rate: configured.price ?? rate,
@@ -615,26 +573,15 @@ export default function BillPage({
     ? legacyInvoiceTotal
     : totals.grandTotal;
 
+  const payment = invoicePayment({ ...paymentInfo, total: displayGrandTotal });
+
   // The QR embeds a compact, readable payment summary so a normal phone QR
   // scanner can display the information without fetching browser-local data.
   // This is not a UPI payment request or a payment confirmation QR.
-  const paymentQrSummary = useMemo(() => {
-    const status = String(paymentInfo.status || "Pending").trim();
-    const isPaid = /^(paid|completed|success)$/i.test(status);
-    const isUnpaid = /^(pending|unpaid|not paid)$/i.test(status);
-
-    // The Admin app currently records Paid/Pending, not a numeric paid amount.
-    // Derive the amount only for those two unambiguous cases.
-    const paidAmount = paymentInfo.paidAmount !== null
-      ? Math.min(displayGrandTotal, Math.max(0, numeric(paymentInfo.paidAmount)))
-      : isPaid
-        ? displayGrandTotal
-        : isUnpaid
-          ? 0
-          : null;
-    const balanceDue = paidAmount === null
-      ? null
-      : round2(Math.max(0, displayGrandTotal - paidAmount));
+  const showBank = brandingVisibility(suppliedSettings).bank;
+  const invoiceQrSummary = useMemo(() => {
+    const { paidAmount, balanceDue } = payment;
+    const status = /^(cancelled|canceled|draft)$/i.test(paymentInfo.status) ? paymentInfo.status : payment.status;
     const amountText = (amount) => amount === null ? "Not recorded" : `INR ${money(amount)}`;
 
     // Include the invoice's actual saved/edited product rows in the QR.
@@ -668,12 +615,12 @@ export default function BillPage({
       `Amount Paid: ${amountText(paidAmount)}`,
       `Balance Due: ${amountText(balanceDue)}`,
       ...(paymentInfo.reference ? [`Payment Ref: ${paymentInfo.reference}`] : []),
-      ...(details.bankName ? [`Bank: ${details.bankName}`] : []),
-      ...(details.bankAccountName ? [`Account Name: ${details.bankAccountName}`] : []),
-      ...(details.bankAccountNumber ? [`Account No: ${details.bankAccountNumber}`] : []),
-      ...(details.bankIfsc ? [`IFSC: ${details.bankIfsc}`] : []),
-      ...(details.bankBranch ? [`Branch: ${details.bankBranch}`] : []),
-      ...(details.bankUpiId ? [`UPI ID: ${details.bankUpiId}`] : []),
+      ...(showBank && details.bankName ? [`Bank: ${details.bankName}`] : []),
+      ...(showBank && details.bankAccountName ? [`Account Name: ${details.bankAccountName}`] : []),
+      ...(showBank && details.bankAccountNumber ? [`Account No: ${details.bankAccountNumber}`] : []),
+      ...(showBank && details.bankIfsc ? [`IFSC: ${details.bankIfsc}`] : []),
+      ...(showBank && details.bankBranch ? [`Branch: ${details.bankBranch}`] : []),
+      ...(showBank && details.bankUpiId ? [`UPI ID: ${details.bankUpiId}`] : []),
       "Payment details supplied by issuer; not independently verified.",
     ];
 
@@ -685,7 +632,7 @@ export default function BillPage({
       `Status: ${draft ? "DRAFT / NOT ISSUED" : loadedInvoiceId ? status.slice(0, 40) : "SAMPLE / NOT ISSUED"}`,
       "See the invoice for products and payment details.",
     ].join("\n");
-  }, [details, paymentInfo, totals, displayGrandTotal, loadedInvoiceId, draft]);
+  }, [details, paymentInfo, totals, displayGrandTotal, loadedInvoiceId, draft, showBank]);
 
   // Two linked inputs: Amount (₹) and Percentage (%) always show together.
   // Percentage is computed from the product gross amount.
@@ -705,8 +652,16 @@ export default function BillPage({
     const totalLimitPaise = limitPaise.reduce((sum, amount) => sum + amount, 0);
     const gross = totals.gross;
     const maximumPercent = discountPercent(totalLimitPaise / 100, gross);
-    const requestedAmount = field === "percentage" ? gross * requested / 100 : requested;
-    const requestedPaise = Math.round(requestedAmount * 100);
+    const requestedPaise = invoiceDiscountPaise(rawValue, field === "percentage" ? "percent" : "amount", Math.round(gross * 100));
+    if (restricted) {
+      if (requestedPaise === null) return setDiscountError("Enter a valid discount.");
+      setDiscountError("");
+      if (requestedPaise === 0) {
+        setLines(previous => previous.map(line => ({ ...line, discount: 0 })));
+        setLineDiscountDrafts({});
+      } else setTotalDiscountDraft({ field, value: rawValue, requestedPaise });
+      return;
+    }
 
     if (
       !Number.isFinite(requested) || requested < 0 ||
@@ -716,7 +671,7 @@ export default function BillPage({
       setDiscountError(
         `Maximum allowed invoice discount: ₹${money(totalLimitPaise / 100)} ` +
         `(${maximumPercent}% of the product gross amount). ` +
-        "Discount cannot reduce any product below its purchase cost."
+        "Review the discount limits for each item."
       );
       return; // Keep the previously applied discount until a valid value is entered.
     }
@@ -727,22 +682,7 @@ export default function BillPage({
       return;
     }
 
-    // Distribute proportionally based on available cost-safe discount capacity.
-    // Largest-remainder rounding makes the allocated paise equal the exact total.
-    const ideal = limitPaise.map((capacity) => requestedPaise * capacity / totalLimitPaise);
-    const shares = ideal.map(Math.floor);
-    let remainder = requestedPaise - shares.reduce((sum, amount) => sum + amount, 0);
-    const priority = ideal
-      .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
-      .sort((a, b) => b.fraction - a.fraction);
-    for (const { index } of priority) {
-      if (remainder <= 0) break;
-      if (shares[index] < limitPaise[index]) {
-        shares[index] += 1;
-        remainder--;
-      }
-    }
-
+    const shares = spreadInvoiceDiscount(requestedPaise, limitPaise);
     setLines((previous) => previous.map((line, index) => ({
       ...line,
       discount: (shares[index] || 0) / 100,
@@ -751,28 +691,12 @@ export default function BillPage({
   }
 
   function changeLineDiscount(line, rawValue, field) {
-    const gross = lineGrossAmount(line);
-    const requested = rawValue === "" ? 0 : Number(rawValue);
-    const converted = field === "percentage" ? gross * requested / 100 : requested;
-    const amount = round2(converted);
-    const maximum = maxLineDiscount(line);
-
-    if (!Number.isFinite(requested) || requested < 0 ||
-        (field === "percentage" && requested > 100) ||
-        !Number.isFinite(amount)) {
-      setMessage("Enter a valid non-negative discount percentage (0–100) or amount.");
-      return;
-    }
-
-    // Existing updateLine clamps excessive discounts to their purchase-cost floor.
-    updateLine(line.id, "discount", amount);
-    if (amount <= maximum) {
-      // Preserve decimals/empty values during typing without breaking linkage.
-      setLineDiscountDrafts((previous) => ({
-        ...previous,
-        [line.id]: { field, value: rawValue },
-      }));
-    }
+    const amount = invoiceDiscountPaise(rawValue, field === "percentage" ? "percent" : "amount",
+      Math.round(lineGrossAmount(line) * 100));
+    const error = amount === null ? "Enter a valid discount." :
+      !restricted && amount > (limitById.get(line.id)?.maximum ?? 0) ? "Discount exceeds the maximum allowed." : "";
+    if (!error) updateLine(line.id, "discount", amount / 100);
+    setLineDiscountDrafts(previous => ({ ...previous, [line.id]: { field, value: rawValue, error } }));
   }
 
   // Edit only Bill To and product rows; all other invoice fields stay read-only.
@@ -813,8 +737,8 @@ export default function BillPage({
 
   async function saveChanges() {
     if (!canEdit || editSavePending.current) return;
-    if (discountError) {
-      setMessage(discountError);
+    if (invalidDiscount) {
+      setMessage(discountError || "Review the highlighted discounts.");
       return;
     }
     if (!loadedInvoiceId) {
@@ -842,9 +766,9 @@ export default function BillPage({
         !Number.isFinite(quantity) || quantity <= 0 ||
         !Number.isFinite(rate) || rate < 0 ||
         !Number.isFinite(discount) || discount < 0 ||
-        Boolean(lineDiscountError(line, line.sellingUnitId && !catalogForLine(line)?.costRestricted ? null : catalogForLine(line)));
+        Boolean(discountProblem(line));
     })) {
-      setMessage("Invalid discount: a product cannot be sold below its purchase price. Set Purchase Price in Products & Services if needed.");
+      setMessage("Check item quantities, sale prices and discounts.");
       return;
     }
     editSavePending.current = true;
@@ -870,7 +794,6 @@ export default function BillPage({
       // Preserve invoice identity, date, seller details, bank settings and payment data.
       const updated = {
         ...original,
-        customerId: details.customerId,
         customerName: details.customerName.trim(),
         total: totals.grandTotal,
         items: lines.map((line) => ({
@@ -880,7 +803,6 @@ export default function BillPage({
           productId: line.productId || "", hsnSac: storedHsn(line), ...unitSnapshot(line),
           ...(line.sellingUnitId ? { sellingUnitId: line.sellingUnitId, conversionFactor: line.conversionFactor } : {}),
           lineId: line.id, price: line.rate,
-          purchasePrice: line.purchasePrice ?? productPurchasePrice(catalogForLine(line)),
           isService: Boolean(line.isService || isServiceProduct(catalogForLine(line))),
           discount: numeric(line.discount),
         })),
@@ -930,6 +852,8 @@ export default function BillPage({
       setMessage("Bill To, products and discounts saved successfully.");
       setLegacyTaxInvoice(false);
       setLegacyInvoiceTotal(confirmed.total);
+      setPaymentInfo(previous => ({ ...previous, status: confirmed.status, method: confirmed.method,
+        paidAmount: recordedPayment(confirmed) ?? invoicePayment(confirmed).paidAmount }));
       editBackupRef.current = null;
       setEditing(false);
       setTotalDiscountDraft(null);
@@ -947,16 +871,6 @@ export default function BillPage({
       setSavingChanges(false);
     }
   }
-
-  const input = (field, label, options = {}) => (
-    <FieldValue
-      editing={false}
-      value={details[field]}
-      onChange={(value) => updateDetail(field, value)}
-      placeholder={label}
-      {...options}
-    />
-  );
 
   if (embedded && !loadedInvoiceId) return null;
 
@@ -988,13 +902,13 @@ export default function BillPage({
               <button type="button" className="gst-btn gst-btn-outline" onClick={cancelSimpleEdit} disabled={savingChanges}>
                 Cancel
               </button>
-              <button type="button" className="gst-btn gst-btn-outline" onClick={saveChanges} disabled={!loadedInvoiceId || savingChanges || Boolean(discountError)}>
+              <button type="button" className="gst-btn gst-btn-outline" onClick={saveChanges} disabled={!loadedInvoiceId || savingChanges || Boolean(invalidDiscount)}>
                 <Save size={15} /> Save Changes
               </button>
             </>
           )}
           {!embedded && canPrint && <button type="button" className="gst-btn gst-btn-primary" onClick={() => window.print()}
-            disabled={editing} title={editing ? "Save or cancel before printing" : "Print the invoice"}>
+            disabled={editing || !printReady} title={editing ? "Save or cancel before printing" : "Print the invoice"}>
             <Printer size={15} /> Print / Save PDF
           </button>}
         </div>
@@ -1049,25 +963,6 @@ export default function BillPage({
               </div>
             )}
             <div id="gst-billto-edit-fields" hidden={billToCollapsed}>
-            <div className="gst-simple-customer-select">
-              <label htmlFor="gst-existing-customer">Select Existing Customer</label>
-              <select
-                id="gst-existing-customer"
-                className="gst-field"
-                value={customers.some((customer) => String(customer.id) === String(details.customerId)) ? details.customerId : ""}
-                onChange={(event) => {
-                  if (event.target.value) chooseCustomer(event.target.value);
-                  else updateDetail("customerId", "");
-                }}
-              >
-                <option value="">Manual customer details</option>
-                {customers.map((customer) => (
-                  <option key={customer.id} value={customer.id}>
-                    {customer.name} — {customer.phone || customer.id}
-                  </option>
-                ))}
-              </select>
-            </div>
             <div className="gst-simple-fields">
               {[
                 ["customerName", "Customer Name *"],
@@ -1170,7 +1065,7 @@ export default function BillPage({
                               const product = catalogForLine(line);
                               const option = sellingOptions(product).find(unit => unit.id === event.target.value);
                               const historical = editBackupRef.current?.lines.find(row => row.id === line.id && row.productId === line.productId && row.sellingUnitId === option?.id);
-                              if (option) setLines(previous => previous.map(row => row.id !== line.id ? row : historical || { ...row, ...catalogueSaleFields(product, option), rate: option.rate, quantity: 1, discount: 0 }));
+                              if (option) setLines(previous => previous.map(row => row.id !== line.id ? row : historical || { ...row, savedAmounts: undefined, purchaseBasis: undefined, ...catalogueSaleFields(product, option), rate: option.rate, quantity: 1, discount: 0 }));
                             }}><option value="" disabled>Saved unit</option>{sellingOptions(catalogForLine(line)).map(option => <option key={option.id} value={option.id}>{unitLabel(option)}</option>)}</select> : <strong>{unitLabel(line)}</strong>}</div>
                             <label className="gst-simple-readonly-value gst-simple-editable-quantity">
                               <span>Quantity</span>
@@ -1195,11 +1090,12 @@ export default function BillPage({
                                   <span>Discount Amount (₹)</span>
                                   <input
                                     id={`gst-discount-amount-${line.id}`}
+                                    aria-invalid={Boolean(lineDiscountDrafts[line.id]?.error || discountProblem(line))}
                                     className="gst-field"
                                     type="number"
                                     inputMode="decimal"
                                     min="0"
-                                    max={maxLineDiscount(line)}
+                                    max={restricted ? undefined : maxLineDiscount(line)}
                                     step="0.01"
                                     value={lineDiscountDrafts[line.id]?.field === "amount"
                                       ? lineDiscountDrafts[line.id].value
@@ -1211,11 +1107,12 @@ export default function BillPage({
                                   <span>Discount Percentage (%)</span>
                                   <input
                                     id={`gst-discount-percent-${line.id}`}
+                                    aria-invalid={Boolean(lineDiscountDrafts[line.id]?.error || discountProblem(line))}
                                     className="gst-field"
                                     type="number"
                                     inputMode="decimal"
                                     min="0"
-                                    max={discountPercent(maxLineDiscount(line), lineGrossAmount(line))}
+                                    max={restricted ? 100 : discountPercent(maxLineDiscount(line), lineGrossAmount(line))}
                                     step="any"
                                     disabled={lineGrossAmount(line) <= 0}
                                     value={lineDiscountDrafts[line.id]?.field === "percentage"
@@ -1225,10 +1122,12 @@ export default function BillPage({
                                   />
                                 </label>
                               </div>
-                              <small className="gst-simple-discount-note">
-                                Applied: ₹{money(line.discount)}. Maximum: ₹{money(maxLineDiscount(line))}
+                              {(lineDiscountDrafts[line.id]?.error || discountProblem(line)) &&
+                                <p role="alert" className="gst-simple-discount-error">{lineDiscountDrafts[line.id]?.error || discountProblem(line)}</p>}
+                              {!restricted && <small className="gst-simple-discount-note">
+                                Applied: ₹{money(line.discount)}. Maximum Allowed Discount: ₹{money(maxLineDiscount(line))}
                                 {` (${discountPercent(maxLineDiscount(line), lineGrossAmount(line))}% of product gross)`}
-                              </small>
+                              </small>}
                             </div>
                           </div>
                           <div className="gst-compact-product-actions">
@@ -1270,7 +1169,7 @@ export default function BillPage({
                     type="number"
                     inputMode="decimal"
                     min="0"
-                    max={round2(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0))}
+                    max={restricted ? undefined : round2(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0))}
                     step="0.01"
                     disabled={!lines.length}
                     value={totalDiscountDraft?.field === "amount"
@@ -1288,7 +1187,7 @@ export default function BillPage({
                     type="number"
                     inputMode="decimal"
                     min="0"
-                    max={discountPercent(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0), totals.gross)}
+                    max={restricted ? 100 : discountPercent(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0), totals.gross)}
                     step="any"
                     disabled={!lines.length || totals.gross <= 0}
                     value={totalDiscountDraft?.field === "percentage"
@@ -1300,9 +1199,9 @@ export default function BillPage({
                 </label>
               </div>
               <p id="gst-total-discount-help" className="gst-simple-discount-note">
-                Maximum allowed: ₹{money(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0))}
-                {` (${discountPercent(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0), totals.gross)}% of product gross). `}
-                Discounts cannot reduce products below purchase price. Missing costs must be entered in Products &amp; Services.
+                {!restricted && <>Maximum allowed: ₹{money(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0))}
+                {` (${discountPercent(lines.reduce((sum, line) => sum + maxLineDiscount(line), 0), totals.gross)}% of product gross). `}</>}
+                Only eligible items can receive discounts.
               </p>
               {discountError && <p className="gst-simple-discount-error" role="alert">{discountError}</p>}
               <div className="gst-simple-discount-calculation">
@@ -1317,7 +1216,7 @@ export default function BillPage({
             <div className="gst-simple-total-preview">Invoice Total: <strong>₹ {money(totals.grandTotal)}</strong></div>
             <div className="gst-simple-footer-actions">
               <button type="button" className="gst-simple-cancel-btn" onClick={cancelSimpleEdit} disabled={savingChanges}>Cancel</button>
-              <button type="button" className="gst-simple-save-btn" onClick={saveChanges} disabled={!loadedInvoiceId || savingChanges || Boolean(discountError)}>
+              <button type="button" className="gst-simple-save-btn" onClick={saveChanges} disabled={!loadedInvoiceId || savingChanges || Boolean(invalidDiscount)}>
                 <Save size={16} /> Save Bill Changes
               </button>
             </div>
@@ -1336,163 +1235,16 @@ export default function BillPage({
           </div>
         )}
         <div className="gst-bill-paper-scale">
-      <main className="gst-invoice-sheet" id={printOnly ? undefined : "invoice"}>
-        {draft && <div className="gst-invoice-draft-mark">DRAFT</div>}
-        <header className="gst-company-head">
-          <div className="gst-company-brand">
-            <div className="gst-small-kicker">INVOICE</div>
-            <h1>
-              <>The Cam Cr<span className="gst-red">e</span>w_TVM</>
-            </h1>
-            <p className="gst-company-subtitle">{input("sellerSubtitle", "Business subtitle")}</p>
-            <p>{input("sellerAddress", "Business address")}</p>
-            <p>Phone: {input("sellerPhone", "Business phone")}</p>
-            <p>Email: {input("sellerEmail", "Business email")}</p>
-          </div>
-          <div className="gst-invoice-head-meta">
-            <div className="gst-invoice-title">INVOICE</div>
-            <div className="gst-invoice-meta-grid">
-              <div><b>Invoice No.</b>{input("invoiceNumber", "Invoice number")}</div>
-              <div><b>Invoice Date</b><span>{formatDate(details.invoiceDate)}</span></div>
-              <div><b>Customer ID</b>{input("customerId", "Customer ID")}</div>
-              <div><b>Terms</b>{input("terms", "Payment terms")}</div>
-            </div>
-          </div>
-        </header>
-
-        <section className="gst-ledger-section">
-          <div className="gst-ledger-customer">
-            <div className="gst-ledger-heading">CONSIGNEE / BILL TO</div>
-            <div className="gst-ledger-body">
-              <div className="gst-ledger-grid">
-                {[
-                  ["Customer Name", "customerName", "Customer name"],
-                  ["Company", "customerCompany", "Company name"],
-                  ["City", "customerCity", "City"],
-                  ["State", "customerState", "State"],
-                  ["PIN Code", "customerPin", "PIN code"],
-                  ["Phone", "customerPhone", "Phone number"],
-                ].map(([label, key, placeholder]) => (
-                  <div className="gst-ledger-field" key={key}>
-                    <span className="gst-ledger-label">{label}</span>
-                    <span className="gst-ledger-colon">:</span>
-                    <div className="gst-ledger-value">{input(key, placeholder)}</div>
-                  </div>
-                ))}
-              </div>
-              <div className="gst-ledger-field gst-ledger-full">
-                <span className="gst-ledger-label">Address</span>
-                <span className="gst-ledger-colon">:</span>
-                <div className="gst-ledger-value">{input("customerAddress", "Street address", { multiline: true })}</div>
-              </div>
-            </div>
-          </div>
-          <aside className="gst-ledger-qr">
-            <div className="gst-ledger-heading gst-ledger-qr-heading">INVOICE DETAILS QR</div>
-            <div className="gst-ledger-qr-content">
-              {details.invoiceNumber?.trim() ? (
-                <>
-                  <QRCodeSVG
-                    value={paymentQrSummary}
-                    size={240}
-                    bgColor="#ffffff"
-                    fgColor="#000000"
-                    marginSize={2}
-                    level="L"
-                    style={{ maxWidth: "100%", height: "auto" }}
-                    aria-label={`Invoice products and payment details QR: ${details.invoiceNumber}`}
-                  />
-                  <span className="gst-ledger-qr-number">{details.invoiceNumber}</span>
-                  <span className="gst-ledger-qr-caption">Scan: Products &amp; Payment</span>
-                </>
-              ) : (
-                <div className="gst-ledger-placeholder">Enter Invoice Number</div>
-              )}
-            </div>
-          </aside>
-        </section>
-<section className="gst-product-section">
-          <div className="gst-products-scroll">
-            <table className="gst-products-table">
-              <colgroup>
-                {[6, 36, 13, 9, 10, 12, 14].map((width, index) => <col key={index} style={{ width: width + "%" }} />)}
-              </colgroup>
-              <thead><tr><th>Sl.No</th><th>Item Description</th><th>HSN/SAC</th><th>Qty</th><th>Unit</th><th>Rate</th><th>Amount</th></tr></thead>
-              <tbody>
-                {totals.entries.map((row, index) => (
-                  <tr key={row.id} className={editing && stockWarningForLine(row) ? "gst-stock-warning-preview" : undefined} title={editing ? (stockWarningForLine(row) || undefined) : undefined}>
-                    <td className="gst-number">{index + 1}</td>
-                    <td className="gst-description"><strong>{row.description || "—"}</strong>{row.productNumber && <small>{row.productNumber}</small>}
-                      {row.discount > 0 && <small>Discount ₹{money(row.discount)}</small>}</td>
-                    <td>{row.hsnSac || "—"}</td>
-                    <td className="gst-num">{numeric(row.quantity)}</td>
-                    <td>{unitLabel(row)}</td>
-                    <td className="gst-num">{money(row.rate)}</td>
-                    <td className="gst-num gst-row-amount">{money(row.total)}</td>
-                  </tr>
-                ))}
-                {totals.entries.length < 6 &&
-                  Array.from({ length: 6 - totals.entries.length }, (_, index) => (
-                    <tr className="gst-blank-row" key={`empty-${index}`}>
-                      {Array.from({ length: 7 }, (_, cell) => <td key={cell}>&nbsp;</td>)}
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-        <section className="gst-totals-area">
-          <div className="gst-total-left">
-            <div className="gst-total-label">AMOUNT IN WORDS</div>
-            <strong>{amountInWords(displayGrandTotal)}</strong>
-          </div>
-          <div className="gst-total-right">
-            <div><span>Subtotal</span><strong>{money(totals.gross)}</strong></div>
-            <div><span>Discount</span><strong>− {money(totals.discount)}</strong></div>
-            {legacyTaxInvoice && !editing ? (
-              <><div><span>Historical GST</span><strong>{money(savedTaxTotal ?? totals.entries.reduce((sum, row) => sum + (row.tax || 0), 0))}</strong></div><div className="gst-grand-total"><span>ORIGINAL INVOICE TOTAL</span><strong>₹ {money(displayGrandTotal)}</strong></div></>
-            ) : (
-              <>
-                {invoiceAdjustment !== 0 && <div><span>Adjustment</span><strong>{money(invoiceAdjustment)}</strong></div>}
-                <div className="gst-grand-total"><span>INVOICE TOTAL</span><strong>₹ {money(displayGrandTotal)}</strong></div>
-              </>
-            )}
-          </div>
-        </section>
-
-
-        <section className="gst-bottom-area">
-          <div className="gst-bottom-left">
-            <div className="gst-section-label">BANK DETAILS</div>
-            <div className="gst-bank-grid">
-              <DetailRow label="ACCOUNT NAME">{input("bankAccountName", "Account holder name")}</DetailRow>
-              <DetailRow label="BANK">{input("bankName", "Bank name")}</DetailRow>
-              <DetailRow label="A/C NO.">{input("bankAccountNumber", "Account number")}</DetailRow>
-              <DetailRow label="BRANCH">{input("bankBranch", "Branch")}</DetailRow>
-              <DetailRow label="IFSC">{input("bankIfsc", "IFSC code")}</DetailRow>
-              {Boolean(details.bankUpiId) && (
-                <DetailRow label="UPI ID">{input("bankUpiId", "UPI ID (optional)")}</DetailRow>
-              )}
-            </div>
-            <div className="gst-declaration">
-              <b>DECLARATION</b>
-              {input("declaration", "Declaration", { multiline: true })}
-            </div>
-          </div>
-          <div className="gst-signatory">
-            <strong>FOR {details.sellerName || "THE CAM CREW_TVM"}</strong>
-            <div className="gst-signature-space" />
-            <span>Authorised Signatory</span>
-          </div>
-        </section>
-
-
-        <section className="gst-conditions">
-          <strong>TERMS AND CONDITIONS</strong>
-          <ol>{termsAndConditions.map((term) => <li key={term}>{term}</li>)}</ol>
-        </section>
-        <footer className="gst-footer">Invoice QR contains a text snapshot of the product list and recorded payment information. It does not confirm receipt of funds or initiate a payment. Verify details before issuing.</footer>
-      </main>
+          <InvoiceDocument legacyTaxInvoice={legacyTaxInvoice && !editing} details={details} settings={suppliedSettings} invoice={suppliedInvoice}
+            payment={payment} paymentInfo={paymentInfo} totals={totals}
+            total={displayGrandTotal} words={amountInWords(displayGrandTotal)} adjustment={invoiceAdjustment}
+            tax={legacyTaxInvoice && !editing ? savedTaxTotal ?? totals.entries.reduce((sum, row) => sum + (row.tax || 0), 0) : 0}
+            money={money} date={formatDate(details.invoiceDate)} conditions={termsAndConditions}
+            qr={invoiceQrSummary} printOnly={printOnly} onReady={() => {
+              if (suppliedInvoice && loadedInvoiceId !== suppliedInvoice.id) return;
+              if (onReady) onReady();
+              else if (standalone) setPrintReady(true);
+            }} />
         </div>
       </section>
       </div>

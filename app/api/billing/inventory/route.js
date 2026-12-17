@@ -4,10 +4,10 @@ import { NextResponse } from "next/server";
 import { getBillingAdminContext } from "@/lib/billingServerAuth";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
 import { hasAdminPermission } from "@/lib/adminPermissions";
-import { isServiceProduct } from "@/components/billingDiscountLimit";
+import { movementMatcher } from "@/lib/inventoryFilters";
 import { stockHistoryQuery } from "@/lib/stockHistoryQuery";
-import { baseQuantityMilli } from "@/lib/inventoryUnits";
-import { invalidBilling, quantityMilli, unitSnapshot } from "@/lib/billingItems";
+import { stockAdjustment, stockReasons } from "@/lib/inventoryUnits";
+import { invalidBilling } from "@/lib/billingItems";
 import { SECTION_COLLECTIONS, assertValidRecordId } from "@/lib/billingFirestoreModel";
 
 export const runtime = "nodejs";
@@ -21,11 +21,15 @@ export async function GET(request) {
   const params = new URL(request.url).searchParams;
   if (params.get("view") !== "history") {
     if (!hasAdminPermission(actor, "products", "view") && !hasAdminPermission(actor, "products", "create")) return reply({ error: "Product permission required." }, 403);
-    const snapshot = await db.collection("camCrewProductCategories").orderBy("name").limit(200).get();
+    const snapshot = await db.collection("camCrewProductCategories").orderBy("name").get();
     return reply({ categories: snapshot.docs.map(doc => ({ id: doc.id, name: doc.get("name"), active: doc.get("active") })) });
   }
   if (!hasAdminPermission(actor, "inventory", "view")) return reply({ error: "Stock history permission required." }, 403);
   try {
+    const exporting = params.get("export") === "1";
+    if (exporting && !hasAdminPermission(actor, "reports", "export")) {
+      return reply({ error: "Export permission required." }, 403);
+    }
     const collection = db.collection("camCrewStockMovements");
     let query = stockHistoryQuery(collection, params);
     if (params.get("cursor")) {
@@ -34,10 +38,35 @@ export async function GET(request) {
       if (!cursor.exists) return reply({ error: "History cursor expired." }, 400);
       query = query.startAfter(cursor);
     }
-    const result = await query.limit(31).get();
-    const docs = result.docs.slice(0, 30);
-    return reply({ movements: docs.map(doc => ({ ...doc.data(), id: doc.id, createdAt: doc.get("createdAt")?.toDate?.()?.toISOString() || null })),
-      nextCursor: result.docs.length > 30 ? docs.at(-1).id : null });
+    const [catalogue, master] = await Promise.all([
+      db.collection(SECTION_COLLECTIONS.products).select("categoryId", "category", "name", "number").get(),
+      db.collection("camCrewProductCategories").select("name", "active").get(),
+    ]);
+    const records = result => result.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+    const match = movementMatcher(records(master), records(catalogue), params);
+    const pageSize = exporting ? 250 : 30;
+    const first = !exporting && !params.get("cursor");
+    const filtered = params.get("category") || params.get("search")?.trim();
+    const movements = [];
+    let total = 0;
+    let nextCursor = null;
+    // Count the whole filtered set once. Firestore cannot aggregate a text
+    // search or a category joined from legacy products, so stream those rows.
+    const scanAll = first && filtered;
+    const page = filtered ? query : query.limit(pageSize + 1);
+    for await (const doc of page.stream()) {
+      const item = match({ ...doc.data(), id: doc.id });
+      if (!item) continue;
+      total++;
+      if (movements.length < pageSize) {
+        movements.push({ ...item, createdAt: item.createdAt?.toDate?.()?.toISOString() || null });
+      } else {
+        nextCursor = movements.at(-1).id;
+        if (!scanAll) break;
+      }
+    }
+    if (first && !filtered && nextCursor) total = (await query.count().get()).data().count;
+    return reply({ movements, nextCursor, ...(first ? { total } : {}) });
   } catch (error) { return reply({ error: error.status ? error.message : "Stock history is unavailable." }, error.status || 503); }
 }
 
@@ -71,42 +100,65 @@ export async function POST(request) {
     }
     if (body.action !== "adjust") return reply({ error: "Unknown inventory action." }, 400);
     if (!hasAdminPermission(actor, "inventory", "adjust")) return reply({ error: "Stock adjustment permission required." }, 403);
-    assertValidRecordId(body.productId);
-    if (typeof body.token !== "string" || !/^[\w-]{8,100}$/.test(body.token) || !["stock_in", "stock_out"].includes(body.type)) {
-      return reply({ error: "An adjustment identifier and direction are required." }, 400);
+    const entries = body.entries === undefined ? [body] : body.entries;
+    if (!Array.isArray(entries) || !entries.length || entries.length > 100 ||
+        typeof body.token !== "string" || !/^[\w-]{8,100}$/.test(body.token)) {
+      throw invalidBilling("Supply a transaction ID and 1 to 100 adjustments.");
     }
-    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
-    if (!reason || reason.length > 300) return reply({ error: "A reason of up to 300 characters is required." }, 400);
-    const ref = db.collection(SECTION_COLLECTIONS.products).doc(body.productId);
-    const id = createHash("sha256").update(JSON.stringify([actor.id, body.token])).digest("hex");
-    const record = db.collection("camCrewStockMovements").doc(id);
+    const ids = new Set();
+    for (const entry of entries) {
+      try { assertValidRecordId(entry?.productId); }
+      catch { throw invalidBilling("Choose a valid product."); }
+      if (ids.has(entry.productId)) throw invalidBilling("Select each product only once.");
+      ids.add(entry.productId);
+      if (typeof entry.reason !== "string" || !entry.reason.trim() || entry.reason.length > 300 ||
+          (body.entries && !stockReasons.includes(entry.reason))) throw invalidBilling("Choose a valid reason.");
+      if (entry.remarks != null && (typeof entry.remarks !== "string" || entry.remarks.length > 500)) {
+        throw invalidBilling("Remarks must be at most 500 characters.");
+      }
+    }
+    const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const transactionId = hash([actor.id, body.token]);
+    const fingerprint = hash(entries);
+    const movements = db.collection("camCrewStockMovements");
+    // The first immutable movement doubles as the receipt for the whole atomic request.
+    const receipt = movements.doc(transactionId);
     await db.runTransaction(async tx => {
-      const [snapshot, existing] = await Promise.all([tx.get(ref), tx.get(record)]);
-      if (existing.exists) {
-        if (existing.get("productId") !== ref.id || existing.get("reason") !== reason ||
-          existing.get("type") !== body.type || existing.get("enteredUnit") !== body.unit ||
-          existing.get("enteredQuantity") !== Number(body.quantity)) throw invalidBilling("Adjustment identifier has already been used.", 409);
+      const prior = await tx.get(receipt);
+      if (prior.exists) {
+        if (prior.get("fingerprint") !== fingerprint) throw invalidBilling("Adjustment identifier has already been used.", 409);
         return;
       }
-      const product = snapshot.data();
-      if (!product || product.stock == null || product.stock === "" || isServiceProduct(product)) {
-        throw invalidBilling("Choose a stock-tracked product.");
-      }
-      const base = unitSnapshot(product);
-      if (!["base", "purchase"].includes(body.unit)) throw invalidBilling("Choose base or purchase units.");
-      const enter = body.unit === "purchase" ? product.inventory?.purchase || base : base;
-      const delta = baseQuantityMilli(body.quantity, enter, base.unit) * (body.type === "stock_out" ? -1 : 1);
-      const before = quantityMilli(product.stock, base.unit, true);
-      const after = before + delta;
-      if (after < 0) throw invalidBilling("Insufficient stock for this adjustment.", 409);
-      quantityMilli(after / 1000, base.unit, true);
-      tx.update(ref, { stock: after / 1000 });
-      tx.create(record, { productId: ref.id, number: product.number || "", name: product.name || "", unit: base.unit,
-        before: before / 1000, after: after / 1000, change: delta / 1000, type: body.type,
-        enteredQuantity: Number(body.quantity), enteredUnit: body.unit, conversionFactor: enter.factor || 1,
-        reason, reference: typeof body.reference === "string" ? body.reference.slice(0, 160) : "",
-        actorId: actor.id, idempotencyKey: id, createdAt: FieldValue.serverTimestamp() });
+      const refs = entries.map(entry => db.collection(SECTION_COLLECTIONS.products).doc(entry.productId));
+      const snapshots = await Promise.all(refs.map(ref => tx.get(ref)));
+      const changes = entries.map((entry, index) => {
+        const product = snapshots[index].data();
+        try {
+          const change = stockAdjustment(product, entry);
+          if (body.entries && (entry.factor !== change.conversionFactor ||
+              entry.baseUnit !== change.unit || entry.baseCustomUnit !== change.customUnit ||
+              entry.selectedUnit !== change.selectedUnit.unit || entry.selectedCustomUnit !== change.selectedUnit.customUnit)) {
+            throw invalidBilling("Unit configuration changed. Refresh and review.", 409);
+          }
+          return change;
+        } catch (error) {
+          throw invalidBilling((product?.number || entry.productId) + " — " + error.message, error.status || 400);
+        }
+      });
+      entries.forEach((entry, index) => {
+        const product = snapshots[index].data();
+        const record = index ? movements.doc(hash([transactionId, index])) : receipt;
+        tx.update(refs[index], { stock: changes[index].after });
+        tx.create(record, {
+          categoryId: product.categoryId || "", category: product.category || "",
+          productId: entry.productId, number: product.number || "", name: product.name || "",
+          ...changes[index], type: entry.type, reason: entry.reason.trim(), remarks: entry.remarks?.trim() || "",
+          reference: typeof entry.reference === "string" ? entry.reference.slice(0, 160) : transactionId,
+          transactionId, fingerprint, idempotencyKey: record.id, actorId: actor.id, actorName: actor.name || "",
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      });
     });
-    return reply({ success: true });
+    return reply({ success: true, transactionId });
   } catch (error) { return reply({ error: error.status ? error.message : "Inventory operation failed." }, error.status || 503); }
 }

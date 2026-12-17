@@ -1,23 +1,28 @@
 'use client';
+import { downloadInvoicePdf } from "@/lib/downloadInvoicePdf";
+import { brandingControls, brandingVisibility } from "@/lib/invoiceBranding";
 import { financialSummary, isPending } from "@/lib/financialSummary";
 import { useState, useMemo, useEffect, useRef, useId, useCallback } from 'react';
 import { useStore } from '@/lib/store';
 import { csvCell } from '@/lib/csv';
-import { createTemporaryId } from '@/lib/browserIds';
+import { invoicePayment } from "@/lib/invoicePayment";
+import { createTemporaryId, createCustomerId } from '@/lib/browserIds';
 import { useUnsavedInvoiceChanges } from '@/lib/useUnsavedInvoiceChanges';
 import BillClient from '@/app/bill/BillClient';
-import { baseQuantityMilli, catalogueSaleFields, defaultSellingOption, inventoryStatus, sellingOptions } from '@/lib/inventoryUnits';
-import InventoryControls from '@/components/billing/InventoryControls';
+import { baseQuantityMilli, catalogueSaleFields, defaultSellingOption, inventoryConfiguration, inventoryStatus, sellingOptions } from '@/lib/inventoryUnits';
+import InventoryControls, { initialInventory } from '@/components/billing/InventoryControls';
+import StockDialog from '@/components/billing/StockDialog';
+import { hasAdminPermission } from '@/lib/adminPermissions';
 import InventoryActions from '@/components/billing/InventoryActions';
 import { matchServiceCustomer } from '@/lib/serviceInvoice';
 import { businessDate } from '@/lib/serviceWorkCatalog';
 import { BILLING_PAYMENT_METHODS, exactBarcodeMatches, invoiceStockDetails, invoiceWhatsAppLink, isBillingDate, searchBillingProducts, spreadInvoiceDiscount } from '@/lib/smartBilling';
-import { configuredSellingRate, catalogSnapshot, invoiceLineAmounts, linePaise, paise, quantityMilli, storedHsn, unitLabel, unitSnapshot, validateHsn, validateUnit } from '@/lib/billingItems';
-import { BillingUnitFields, quantityAttributes } from './billing/BillingUnitFields';
-import { productPurchasePrice, maxAllowedLineDiscount, lineDiscountError, isServiceProduct } from '@/components/billingDiscountLimit';
-import { currency, shortCurrency, niceDate, isoToday } from '@/lib/data';
+import { configuredSellingRate, catalogSnapshot, invoiceLineAmounts, linePaise, paise, quantityAttributes, quantityMilli, storedHsn, unitLabel, unitSnapshot, validateHsn, validateUnit } from '@/lib/billingItems';
+import { useDiscountLimits } from '@/lib/useDiscountLimits';
+import { productPurchasePrice, invoiceDiscountPaise, productPricingError, lineDiscountError, isServiceProduct } from '@/components/billingDiscountLimit';
+import { currency, niceDate } from '@/lib/data';
 import { SummaryCards, SalesGraph, PaymentAnalytics, RecentInvoices, QuickActions } from './Widgets';
-import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Settings as SettingsIcon, Edit2, CalendarDays, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { Plus, Search, Eye, Trash2, Printer, ArrowLeft, Save, Check, Download, FileText, Users, Package, Wallet, Receipt, ChartNoAxesCombined, Edit2, CalendarDays, X, ChevronDown, ChevronUp } from 'lucide-react';
 
 function InvoicePrintJob({ job, customers, settings, close }) {
   const started = useRef(false);
@@ -44,6 +49,32 @@ function InvoicePrintJob({ job, customers, settings, close }) {
   </div>;
 }
 
+function InvoicePdfJob({ job, customers, settings, close }) {
+  const documentRef = useRef(null);
+  const started = useRef(false);
+
+  async function download() {
+    if (started.current) return;
+    started.current = true;
+    try {
+      const sheet = documentRef.current?.querySelector('.invoice-pages');
+      await downloadInvoicePdf(sheet, job.invoice.id, Boolean(job.draft));
+    } catch (error) {
+      window.alert(error.message || 'Unable to download PDF.');
+    } finally {
+      close(null);
+    }
+  }
+
+  return (
+    <div ref={documentRef} aria-hidden="true" className="no-print"
+      style={{ position: 'fixed', left: '-10000px', top: 0, width: '794px', pointerEvents: 'none' }}>
+      <BillClient invoice={job.invoice} customers={customers} settings={settings} canEdit={false}
+        draft={Boolean(job.draft)} onReady={download} printOnly />
+    </div>
+  );
+}
+
 const blankCustomer = { name: '', company: '', phone: '', email: '', address: '', city: '', state: 'Kerala', pin: '' };
 const blankProduct = { number: '', name: '', category: 'CCTV Cameras', productType: '', sku: '', barcode: '', brand: '', model: '', purchasePrice: '', price: '', salePrice: '', stock: '', hsnSac: '', unit: 'nos', customUnit: '' };
 
@@ -54,16 +85,58 @@ function productInvoiceRate(product) {
   return configuredSellingRate(product, defaultSellingOption(product));
 }
 
-// The catalogue supplies a preview warning. The billing transaction checks live stock.
-function productStockWarning(product, quantity = 1) {
-  if (!product || isServiceProduct(product)) return null;
-  const rawStock = product.stock;
-  if (rawStock === null || rawStock === undefined || String(rawStock).trim() === '') return null;
-  const available = Number(rawStock);
-  if (!Number.isFinite(available) || available < 0) return null;
-  if (available === 0) return 'Out of Stock';
-  if (Number(quantity) > available) return `Only ${available} in stock`;
+// Notify other invoice tabs without sharing catalogue data or permissions.
+function notifyCatalogueChange() {
+  if (!window.BroadcastChannel) return;
+  const channel = new BroadcastChannel('cam-crew-catalogue');
+  channel.postMessage('refresh');
+  channel.close();
+}
+
+function draftSale(product, option) {
+  return {
+    ...catalogSnapshot(product), isService: isServiceProduct(product),
+    purchasePrice: productPurchasePrice(product),
+    ...catalogueSaleFields(product, option), price: configuredSellingRate(product, option),
+  };
+}
+
+function sameSellingUnit(item, sale) {
+  return (item.sellingUnitId || '') === (sale.sellingUnitId || '') &&
+    item.unit === sale.unit && (item.customUnit || '') === (sale.customUnit || '') &&
+    Number(item.conversionFactor ?? 1) === Number(sale.conversionFactor ?? 1) &&
+    item.quantityPrecision === sale.quantityPrecision;
+}
+
+function catalogueReview(item, product) {
+  if (!item.productId) return null;
+  if (!product) return { message: 'Product unavailable. Replace or remove this item.' };
+  const option = item.sellingUnitId
+    ? sellingOptions(product).find(unit => unit.id === item.sellingUnitId)
+    : defaultSellingOption(product);
+  const sale = draftSale(product, option);
+  if (!sameSellingUnit(item, sale) || (item.sellingUnitId && !option)) {
+    return { message: 'Selling unit changed. Select a current unit or replace this item.' };
+  }
+  if (sale.price == null) return { message: 'No selling price configured for this unit.' };
+  if (item.price == null || item.price === '' || Number(item.price) !== sale.price) {
+    return { sale, message: 'Catalogue price changed to ' + currency(sale.price) + ' per ' + unitLabel(sale) + '.' };
+  }
   return null;
+}
+
+// Round down to a sellable quantity that also converts exactly into the base unit.
+function availableInUnit(baseMilli, item, product) {
+  if (!item.sellingUnitId) return Math.max(0, baseMilli) / 1000;
+  const factor = BigInt(quantityMilli(item.conversionFactor ?? 1, 'm'));
+  const step = item.unit === 'custom' && item.quantityPrecision != null
+    ? 10 ** (3 - item.quantityPrecision) : Math.round(quantityAttributes(item.unit).step * 1000);
+  const baseStep = Math.round(quantityAttributes(unitSnapshot(product).unit).step * 1000);
+  const divisor = baseStep * 1000;
+  const gcd = (a, b) => b ? gcd(b, a % b) : a;
+  const increment = BigInt(step * divisor / gcd(step * Number(factor), divisor));
+  const milli = BigInt(Math.max(0, baseMilli)) * 1000n / factor;
+  return Number(milli / increment * increment) / 1000;
 }
 
 // New invoices use a simple GST-free line calculation. Legacy GST fields are
@@ -306,6 +379,7 @@ export function Invoices({ go, view, admin }) {
   const canPrint = isSuperAdmin || admin?.permissions?.invoices?.print === true || canCreate;
   const canDelete = isSuperAdmin || admin?.permissions?.invoices?.delete === true;
   const [printJob, setPrintJob] = useState(null);
+  const [pdfJob, setPdfJob] = useState(null);
   const [query, setQuery] = useState(''), [status, setStatus] = useState('All');
   useEffect(() => {
     const q = sessionStorage.getItem('cam-crew-search');
@@ -328,6 +402,7 @@ export function Invoices({ go, view, admin }) {
         <select className="field max-w-[160px]" value={status} onChange={e => setStatus(e.target.value)}>
           <option>All</option>
           <option>Paid</option>
+          <option>Partially Paid</option>
           <option>Pending</option></select>
       </div>
       <div className="table-wrap">
@@ -349,9 +424,9 @@ export function Invoices({ go, view, admin }) {
                 <div className="flex gap-2">
                   <button title="View" onClick={() => view(x.id)} className="btn btn-outline !p-2"><Eye size={15} /></button>
                   {canPrint && <button type="button" title="Print" aria-label={`Print ${x.id}`} onClick={() => setPrintJob({ invoice: x })}
-                    className="btn btn-outline !p-2" disabled={Boolean(printJob)}><Printer size={15} /></button>}
-                  {canPrint && <button type="button" title="Choose Save as PDF in the browser dialog" aria-label={`Download PDF ${x.id}`}
-                    onClick={() => setPrintJob({ invoice: x })} className="btn btn-outline !p-2" disabled={Boolean(printJob)}><Download size={15} /></button>}
+                    className="btn btn-outline !p-2" disabled={Boolean(printJob || pdfJob)}><Printer size={15} /></button>}
+                  {canPrint && <button type="button" title="Download PDF" aria-label={`Download PDF ${x.id}`}
+                    onClick={() => setPdfJob({ invoice: x })} className="btn btn-outline !p-2" disabled={Boolean(printJob || pdfJob)}><Download size={15} />{pdfJob?.invoice.id === x.id && "Downloading..."}</button>}
                   {canDelete && !x.serviceRequestId && <button type="button" title="Delete" aria-label={`Delete ${x.id}`} onClick={() => removeInvoice(x.id)} className="btn btn-danger !p-2"><Trash2 size={15} /></button>}
                 </div>
               </td>
@@ -364,8 +439,37 @@ export function Invoices({ go, view, admin }) {
     </div>
     </div>
     {printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />}
+    {pdfJob && <InvoicePdfJob job={pdfJob} customers={customers} settings={settings} close={setPdfJob} />}
   </>;
 }
+function RecordPayment({ invoice, method, update, disabled }) {
+  const [amount, setAmount] = useState('');
+  const [saving, setSaving] = useState(false);
+  const { paidAmount, balanceDue } = invoicePayment(invoice);
+  const received = amount === '' ? balanceDue : Number(amount);
+  const valid = amount === '' || (/^\d+(?:\.\d{1,2})?$/.test(amount) && received > 0 && received <= balanceDue);
+  async function save() {
+    if (!valid || saving || !BILLING_PAYMENT_METHODS.includes(method)) return;
+    setSaving(true);
+    try {
+      const totalPaid = Math.round((paidAmount + received) * 100) / 100;
+      const status = invoicePayment({ ...invoice, paidAmount: totalPaid }).status;
+      if (await update('invoices', rows => rows.map(row => row.id === invoice.id
+        ? { ...row, paidAmount: totalPaid, status, method } : row))) setAmount('');
+    } finally {
+      setSaving(false);
+    }
+  }
+  return <>
+    <input className="field !w-32" aria-label="New payment amount" placeholder={String(balanceDue)}
+      inputMode="decimal" value={amount} disabled={disabled || saving} aria-invalid={!valid}
+      onChange={event => setAmount(event.target.value)} />
+    <Button kind="light" onClick={save} disabled={disabled || saving || !valid || !method}>
+      <Check size={14} />{received === balanceDue ? 'Mark Paid' : 'Add Payment'}
+    </Button>
+  </>;
+}
+
 export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
   const { invoices, customers, products, settings, update } = useStore();
   const isSuperAdmin = admin?.role === "superadmin";
@@ -375,6 +479,7 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
   const invoice = invoices.find((item) => item.id === id);
   const [editing, setEditing] = useState(false);
   const [printJob, setPrintJob] = useState(null);
+  const [pdfJob, setPdfJob] = useState(null);
   const startedPrint = useRef(false);
   useEffect(() => {
     if (autoPrint && canPrint && invoice && !startedPrint.current) {
@@ -384,10 +489,6 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
   }, [autoPrint, canPrint, invoice]);
 
   const [selectedMethod, selectMethod] = useState('');
-  function markPaid() {
-    if (!BILLING_PAYMENT_METHODS.includes(selectedMethod)) return;
-    update('invoices', (records) => records.map((item) => item.id === id ? { ...item, status: 'Paid', method: selectedMethod } : item));
-  }
 
   return <>
     <div className="no-print">
@@ -397,8 +498,13 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
           {invoice && canUpdate && isPending(invoice) && <><select aria-label="Payment method" value={selectedMethod} onChange={e => selectMethod(e.target.value)}>
             <option value="">Select method</option>
             {BILLING_PAYMENT_METHODS.map(m => <option key={m}>{m}</option>)}
-          </select><Button kind="light" onClick={markPaid} disabled={editing || !selectedMethod}><Check size={16} />Mark Paid</Button></>}
-          {invoice && canPrint && <Button onClick={() => window.print()} disabled={editing}><Printer size={16} />Print / Save PDF</Button>}
+          </select><RecordPayment key={id} invoice={invoice} method={selectedMethod} update={update} disabled={editing} /></>}
+          {invoice && canPrint && <>
+            <Button onClick={() => setPrintJob({ invoice })} disabled={editing || !!pdfJob}><Printer size={16} />Print</Button>
+            <Button kind="outline" onClick={() => setPdfJob({ invoice })} disabled={editing || !!pdfJob || !!printJob}>
+              <Download size={16} />{pdfJob ? "Downloading..." : "Download PDF"}
+            </Button>
+          </>}
         </div>
       } />
     </div>
@@ -408,16 +514,23 @@ export function InvoiceDetails({ id, go, admin, registerLeave, autoPrint }) {
           saveSuppliedInvoice={(record) => update('invoices', (records) => records.map((item) => item.id === id ? record : item), { returnSaved: true })} />
       : <Empty text="Invoice not found." />}</div>
     {printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />}
+    {pdfJob && <InvoicePdfJob job={pdfJob} customers={customers} settings={settings} close={setPdfJob} />}
   </>;
 }
 export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewService }) {
-  const { products, customers, invoices, update, settings } = useStore();
+  const { products, customers, invoices, update, settings, refresh } = useStore();
+  useEffect(() => {
+    if (!window.BroadcastChannel || !refresh) return;
+    const channel = new BroadcastChannel('cam-crew-catalogue');
+    channel.onmessage = () => refresh({ force: true });
+    return () => channel.close();
+  }, [refresh]);
   const canViewInvoices = admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true;
 
   const [customerId, setCustomerId] = useState('');
   const [defaultDate] = useState(() => businessDate());
   const [date, setDate] = useState(defaultDate);
-  const [terms, setTerms] = useState('Due on Receipt');
+  const [partialAmount, setPartialAmount] = useState('');
   const [dueDate, setDueDate] = useState('');
   const [status, setStatus] = useState('Pending');
   const [method, setMethod] = useState('UPI');
@@ -436,16 +549,27 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   const [splitPreview, setSplitPreview] = useState(false);
   const [zoom, setZoom] = useState(100);
   const [validationError, setValidationError] = useState('');
-  const [items, setItems] = useState([]);
+  const [draftItems, setItems] = useState([]);
+  const productById = useMemo(() => new Map(products.map(product => [String(product.id), product])), [products]);
+  // Draft storage omits costs. Derive the current discount floor without repricing
+  // a line or making a catalogue refresh count as an unsaved invoice edit.
+  const items = useMemo(() => draftItems.map(item => {
+    const product = productById.get(item.productId);
+    if (!product) return item;
+    const option = sellingOptions(product).find(unit => unit.id === item.sellingUnitId);
+    const purchasePrice = option ? catalogueSaleFields(product, option).purchasePrice : productPurchasePrice(product);
+    return { ...item, purchasePrice };
+  }), [draftItems, productById]);
   const [overallDiscount, setOverallDiscount] = useState('');
   const [overallMode, setOverallMode] = useState('amount');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [previewInvoice, setPreviewInvoice] = useState(null);
   const [printJob, setPrintJob] = useState(null);
+  const [pdfJob, setPdfJob] = useState(null);
   const [finalizedInvoice, setFinalizedInvoice] = useState(null);
   const [actionMessage, setActionMessage] = useState('');
-  const [quickProduct, setQuickProduct] = useState(false);
+  const [rejectedQuantity, setRejectedQuantity] = useState(null);
   const [removedItem, setRemovedItem] = useState(null);
   useEffect(() => {
     if (!removedItem) return;
@@ -454,7 +578,6 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   }, [removedItem]);
   const [recentIds, setRecentIds] = useState([]);
   const replacementId = useRef(null);
-  const canQuickAdd = admin?.role === 'superadmin' || admin?.permissions?.products?.create === true;
   const [draftBaseline, setDraftBaseline] = useState(null);
   const [draftReady, setDraftReady] = useState(false);
   const [draftSaving, setDraftSaving] = useState(false);
@@ -473,9 +596,9 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   const [newCustomer, setNewCustomer] = useState({ ...blankCustomer });
   const [newCustomerError, setNewCustomerError] = useState('');
   const [stockMessage, setStockMessage] = useState('');
-  const [discountNotice, setDiscountNotice] = useState('');
-  const editableInvoice = JSON.stringify({ customerId, date, terms, dueDate, status, method, items, notes, overallDiscount, overallMode });
-  const emptyInvoice = JSON.stringify({ customerId: '', date: defaultDate, terms: 'Due on Receipt', dueDate: '', status: 'Pending', method: 'UPI', items: [], notes: '', overallDiscount: '', overallMode: 'amount' });
+  const editableInvoice = JSON.stringify({ customerId, date, partialAmount, dueDate, status, method,
+    items: draftItems.map(({ purchasePrice, purchaseBasis, ...item }) => item), notes, overallDiscount, overallMode });
+  const emptyInvoice = JSON.stringify({ customerId: '', date: defaultDate, partialAmount: '', dueDate: '', status: 'Pending', method: 'UPI', items: [], notes: '', overallDiscount: '', overallMode: 'amount' });
   const dirty = !finalizedInvoice && editableInvoice !== (draftBaseline ?? emptyInvoice);
   useUnsavedInvoiceChanges(dirty, saving, registerLeave);
   useEffect(() => {
@@ -505,13 +628,13 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       }
       if (cancelled || !Array.isArray(draft?.items)) return;
       const restored = {
-        customerId: draft.customerId ?? '', date: draft.date || defaultDate, terms: draft.terms || 'Due on Receipt', dueDate: draft.dueDate || '',
-        status: draft.status === 'Paid' ? 'Paid' : 'Pending', method: draft.method || 'UPI',
+        customerId: draft.customerId ?? '', date: draft.date || defaultDate, partialAmount: draft.partialAmount || '', dueDate: draft.dueDate || '',
+        status: ['Paid', 'Partially Paid'].includes(draft.status) ? draft.status : 'Pending', method: draft.method || 'UPI',
         items: draft.items.map(({ purchasePrice, ...item }) => item), notes: draft.notes ?? '', overallDiscount: draft.overallDiscount || '', overallMode: draft.overallMode === 'percent' ? 'percent' : 'amount',
       };
       setCustomerId(restored.customerId);
       setDate(restored.date);
-      setTerms(restored.terms);
+      setPartialAmount(restored.partialAmount);
       setDueDate(restored.dueDate);
       setStatus(restored.status);
       setMethod(restored.method);
@@ -551,7 +674,6 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     return `${prefixWithYear}${String(nextNumber).padStart(3, '0')}`;
   }, [date, defaultDate, invoices, settings?.invoicePrefix]);
 
-  const productById = useMemo(() => new Map(products.map(product => [String(product.id), product])), [products]);
   const filteredProducts = useMemo(() => {
     const matches = searchBillingProducts(products, productQuery, servicesOnly);
     if (productQuery.trim() || !recentIds.length) return matches.slice(0, 10);
@@ -564,6 +686,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
 
   const closeProductSearch = useCallback(() => {
     replacementId.current = null;
+    setServicesOnly(false);
     setShowOptions(false);
     setProductIndex(-1);
   }, []);
@@ -588,21 +711,34 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   }, [activeProductIndex, productIndex, filteredProducts.length]);
   const stockDetails = useMemo(() => invoiceStockDetails(items, products), [items, products]);
   const stockWarnings = stockDetails.warnings;
+  const reviews = useMemo(() => items.map(item => catalogueReview(item, productById.get(item.productId))), [items, productById]);
 
   const rows = useMemo(() => items.map(invoiceLineTotals), [items]);
   const subtotal = rows.reduce((sum, row) => sum + row.gross, 0);
   const discount = rows.reduce((sum, row) => sum + row.discount, 0);
   const netPaise = Math.round(rows.reduce((sum, row) => sum + row.amount, 0) * 100);
-  const rawOverall = Number(overallDiscount || 0);
-  const requestedDiscount = overallMode === 'percent' ? Math.round(netPaise * rawOverall / 100) : Math.round(rawOverall * 100);
-  const capacities = items.map(item => {
-    const product = productById.get(item.productId);
-    return Math.max(0, Math.round((maxAllowedLineDiscount(item, item.sellingUnitId && !product?.costRestricted ? null : product) - Number(item.discount || 0)) * 100));
+  const requestedDiscount = invoiceDiscountPaise(overallDiscount, overallMode, netPaise);
+  const limits = useDiscountLimits(items, products, undefined, requestedDiscount);
+  const restricted = admin?.role !== 'superadmin' || limits.some(limit => limit.restricted);
+  const discountErrors = items.map((item, index) => {
+    const limit = limits[index];
+    if (limit.pending || !item.productId || !item.qty || item.price == null) return null;
+    if (limit.unavailable && Number(item.discount)) return 'Unable to verify discount. Refresh the catalogue.';
+    return lineDiscountError(item, null, limit);
   });
-  const allocation = rawOverall >= 0 && (overallMode !== 'percent' || rawOverall <= 100) && requestedDiscount <= netPaise
-    ? spreadInvoiceDiscount(requestedDiscount, capacities)
-    : null;
+  const capacities = limits.map((limit, index) => discountErrors[index] ? 0 :
+    Math.max(0, (limit.maximum ?? 0) - Math.round(rows[index].discount * 100)));
+  const overallMaximum = capacities.reduce((sum, amount) => sum + amount, 0);
+  const shares = limits.map(limit => limit.share ?? 0);
+  const allocation = requestedDiscount === null || requestedDiscount > netPaise ? null :
+    restricted ? (shares.reduce((sum, share) => sum + share, 0) === requestedDiscount ? shares : null)
+      : spreadInvoiceDiscount(requestedDiscount, capacities);
+  const checkingLimits = limits.some(limit => limit.pending);
+  const invalidDiscount = discountErrors.some(Boolean) || !allocation ||
+    checkingLimits;
   const grandTotal = (netPaise - (allocation ? requestedDiscount : 0)) / 100;
+  const paidAmount = status === 'Paid' ? grandTotal : status === 'Partially Paid' ? Number(partialAmount) : 0;
+  const payment = invoicePayment({ total: grandTotal, paidAmount });
   const totalQty = items.reduce((sum, row) => sum + (Number(row.qty) || 0), 0);
 
   function selectCustomer(nextId) {
@@ -653,7 +789,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
 
     const customer = {
       ...entry,
-      id: `C${Date.now()}${Math.random().toString(36).slice(2, 6)}`,
+      id: createCustomerId(),
     };
 
     try {
@@ -672,21 +808,63 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     }
   }
 
+  function applySelection(product, nextItems) {
+    const warning = invoiceStockDetails(nextItems, [product]).warnings.get(String(product.id));
+    if (warning) {
+      setStockMessage(warning);
+      return false;
+    }
+    setStockMessage('');
+    setRejectedQuantity(null);
+    setItems(nextItems);
+    return true;
+  }
+
   function addProduct(product) {
+    if (inventoryStatus(product) === 'Out of stock') {
+      setStockMessage(product.name + ' is out of stock.');
+      return;
+    }
     if (!product || !String(product.number || '').trim() || !String(product.name || '').trim()) {
       alert('This catalogue product is missing a product number or name. Please update it in Products & Services.');
       return;
     }
-    const target = replacementId.current;
-    const rowId = target || createTemporaryId();
-    if (!target && items.length >= 100) return setStockMessage('An invoice can contain up to 100 items.');
-    const row = { _rowId: rowId, ...catalogSnapshot(product), qty: 1, discount: 0,
-      purchasePrice: productPurchasePrice(product), isService: isServiceProduct(product),
-      ...catalogueSaleFields(product), price: productInvoiceRate(product) };
-    setItems(previous => target ? previous.map(item => item._rowId === target ? row : item) : [...previous, row]);
-    replacementId.current = null;
+    const target = items.find(item => item._rowId === replacementId.current);
+    const option = defaultSellingOption(product);
+    const sale = draftSale(product, option);
+    // Changing a populated row is explicit replacement, even when another row matches.
+    const base = unitSnapshot(product);
+    // Increment a compatible line without multiplying its fixed rupee discount.
+    const matches = !target?.productId && items.filter(item =>
+      item.productId === sale.productId && sameSellingUnit(item, sale) &&
+      item.price != null && item.price !== '' && Number(item.price) === sale.price &&
+      (product.costRestricted || !lineDiscountError(item, product)));
+    const existing = matches && (matches.find(item => !Number(item.discount)) || matches[0]);
+    const rowId = existing?._rowId || target?._rowId || createTemporaryId();
+    let nextItems;
+    if (existing) {
+      let qty;
+      try {
+        qty = (quantityMilli(existing.qty, existing.unit, true) + 1000) / 1000;
+        if (existing.sellingUnitId) {
+          baseQuantityMilli(qty, { ...existing, factor: existing.conversionFactor, precision: existing.quantityPrecision }, base.unit);
+        } else {
+          quantityMilli(qty, existing.unit);
+        }
+      } catch (error) {
+        return setStockMessage(error.message);
+      }
+      const updated = { ...existing, qty };
+      const error = !product.costRestricted && lineDiscountError(updated, product);
+      if (error) return setStockMessage(error);
+      nextItems = items.filter(item => item !== target).map(item => item === existing ? updated : item);
+    } else {
+      if (!target && items.length >= 100) return setStockMessage('An invoice can contain up to 100 items.');
+      const row = { _rowId: rowId, ...sale, qty: 1, discount: 0 };
+      nextItems = target ? items.map(item => item === target ? row : item) : [...items, row];
+    }
+    if (!applySelection(product, nextItems)) return;
     setRecentIds(previous => [String(product.id), ...previous.filter(id => id !== String(product.id))].slice(0, 10));
-    setStockMessage('');
     setProductQuery('');
     closeProductSearch();
     requestAnimationFrame(() => document.getElementById('quantity-' + rowId)?.focus());
@@ -694,6 +872,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
 
   function openItemSearch(rowId = null, serviceOnly = false) {
     replacementId.current = rowId;
+    setStockMessage('');
     setServicesOnly(serviceOnly);
     setProductQuery('');
     setProductIndex(-1);
@@ -709,21 +888,40 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     openItemSearch(rowId);
   }
 
-  function duplicateItem(item, product) {
-    if (!product || items.length >= 100) return;
-    const option = sellingOptions(product).find(unit => unit.id === item.sellingUnitId);
-    if (item.sellingUnitId && !option) return setStockMessage('Select an active selling unit before duplicating this item.');
-    const duplicate = { ...item, ...catalogueSaleFields(product, option), _rowId: createTemporaryId(),
-      price: configuredSellingRate(product, option), discount: 0 };
-    setItems(previous => [...previous, duplicate]);
+  function changeSellingUnit(item, product, option) {
+    if (!option) return;
+    const updated = { ...draftSale(product, option), _rowId: item._rowId, qty: item.qty, discount: item.discount };
+    if (updated.price == null) return setStockMessage('No selling price configured for this unit.');
+    const catalog = product;
+    try {
+      baseQuantityMilli(updated.qty, option, unitSnapshot(product).unit);
+      // Keep separately discounted lines intact. Combining rounded fractional lines
+      // must not change the total even when both have the same rate.
+      const match = items.find(other => other !== item && other.productId === updated.productId &&
+        sameSellingUnit(other, updated) && other.price === updated.price &&
+        !Number(other.discount) && !Number(updated.discount));
+      if (match) {
+        const qty = (quantityMilli(match.qty, match.unit) + quantityMilli(updated.qty, updated.unit)) / 1000;
+        const combined = { ...match, qty };
+        baseQuantityMilli(qty, option, unitSnapshot(product).unit);
+        const gross = row => linePaise(row.qty, row.price, 0, row.unit).gross;
+        if (gross(combined) === gross(match) + gross(updated) && !lineDiscountError(combined, catalog)) {
+          if (applySelection(product, items.filter(row => row !== item).map(row => row === match ? combined : row))) {
+            requestAnimationFrame(() => document.getElementById('quantity-' + match._rowId)?.focus());
+          }
+          return;
+        }
+      }
+      applySelection(product, items.map(row => row === item ? updated : row));
+    } catch (error) { setStockMessage(error.message); }
   }
 
-  function moveItem(index, delta) {
-    setItems(previous => {
-      const next = [...previous];
-      [next[index], next[index + delta]] = [next[index + delta], next[index]];
-      return next;
-    });
+  function confirmDraftPrice(item, sale) {
+    if (!window.confirm('Apply ' + currency(sale.price) + ' per ' + unitLabel(sale) + ' to ' + item.name + '?')) return;
+    const updated = { ...item, price: sale.price, purchasePrice: sale.purchasePrice };
+    setItems(previous => previous.map(row => row._rowId === item._rowId ? updated : row));
+    setValidationError('');
+    setStockMessage('');
   }
 
   function productSearchKey(event) {
@@ -753,32 +951,23 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       return;
     }
     const product = activeProduct || matches[0];
-    if (!product) return;
-    const existing = !replacementId.current && matches.length && items.find((item) => item.productId === String(product.id));
-    if (existing) {
-      editor.current?.querySelector(`[data-item-id="${CSS.escape(existing._rowId)}"] input[aria-label="Line quantity"]`)?.focus();
-      setProductQuery('');
-      closeProductSearch();
-    } else {
-      addProduct(product);
-    }
+    if (product) addProduct(product);
   }
 
   function changeItem(rowId, key, value) {
+    setStockMessage('');
     const target = items.find((item) => item._rowId === rowId);
     if (!target) return;
     const updated = { ...target, [key]: value };
     const product = productById.get(target.productId);
-    const catalog = target.sellingUnitId && !product?.costRestricted ? null : product;
-    const max = maxAllowedLineDiscount(updated, catalog);
-    if (key === 'discount' && Number(value) > max) {
-      setDiscountNotice(`Maximum allowed discount for ${target.name} is ₹${max.toFixed(2)}. The selling amount cannot fall below purchase price.`);
-      updated.discount = max;
-    } else if (key === 'qty' && Number(updated.discount) > max) {
-      updated.discount = max;
-      setDiscountNotice(`Discount adjusted to ₹${max.toFixed(2)} because the quantity changed.`);
-    } else {
-      setDiscountNotice('');
+    if (key === 'qty') {
+      setRejectedQuantity(null);
+      const proposed = items.map(item => item === target ? updated : item);
+      const warning = product && invoiceStockDetails(proposed, [product]).warnings.get(target.productId);
+      if (warning && Number(value) > Number(target.qty)) {
+        setRejectedQuantity({ rowId, warning });
+        return;
+      }
     }
     setItems((previous) => previous.map((item) => item._rowId === rowId ? updated : item));
   }
@@ -797,12 +986,16 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       if (previewInvoice) setPreviewInvoice(null);
       if (selector) requestAnimationFrame(() => editor.current?.querySelector(selector)?.focus());
     };
-    if (status === 'Paid' && !BILLING_PAYMENT_METHODS.includes(method)) return invalid('Choose a supported payment method.');
+    if (status === 'Partially Paid' && (!/^\d+(?:\.\d{1,2})?$/.test(partialAmount) || payment.status !== status))
+      return invalid('Enter an amount received greater than zero and below the invoice total, with at most two decimal places.');
+    if (status !== 'Pending' && !BILLING_PAYMENT_METHODS.includes(method)) return invalid('Choose a supported payment method.');
     if (!selectedCustomer) return invalid('Select a customer.', '[aria-label="Search and select customer"]');
     if (!isBillingDate(date)) return invalid('Enter a valid invoice date.', '[aria-label="Invoice Date"]');
     if (dueDate && (!isBillingDate(dueDate) || dueDate < date)) return invalid('The due date must be on or after the invoice date.', '[aria-label="Due Date"]');
     if (!items.length) return invalid('Add at least one invoice item.', '[aria-label="Search by product number or name"]');
+    if (reviews.some(Boolean)) return invalid('Review the highlighted catalogue changes before saving.', '[data-catalogue-review] button');
     if (stockWarnings.size) return invalid(stockWarnings.values().next().value, '[aria-label="Line quantity"]');
+    if (discountErrors.some(Boolean) || (checkingLimits && invalidDiscount)) return invalid('Review the item discounts before saving.', '[aria-invalid=true]');
     if (!allocation) return invalid('Overall discount exceeds the remaining permitted discount.', '[aria-label="Overall discount"]');
     try {
       for (const item of items) {
@@ -821,17 +1014,15 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
         const quantity = Number(item.qty);
         const rate = Number(item.price);
         const lineDiscount = Number(item.discount);
-        const product = productById.get(item.productId);
         return (
           !String(item.name || '').trim() ||
           !Number.isFinite(quantity) || quantity <= 0 ||
           !Number.isFinite(rate) || rate < 0 ||
-          !Number.isFinite(lineDiscount) || lineDiscount < 0 ||
-          Boolean(lineDiscountError(item, item.sellingUnitId && !product?.costRestricted ? null : product))
+          !Number.isFinite(lineDiscount) || lineDiscount < 0
         );
       })
     ) {
-      return invalid('Check item descriptions, quantities, rates and discounts. A discount cannot reduce an item below its purchase cost.');
+      return invalid('Check item descriptions, quantities, rates and discounts.');
     }
     if (invoices.some((invoice) => invoice.id === number)) {
       return invalid('This invoice number already exists. Refresh and review the existing invoice.');
@@ -841,7 +1032,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   }
 
   function buildInvoice(number = invoiceNumber) {
-    const normalizedItems = items.map(({ _rowId, ...item }, index) => ({
+    const normalizedItems = items.map(({ _rowId, purchasePrice, purchaseBasis, ...item }, index) => ({
       ...item, lineId: _rowId,
       number: String(item.number || '').trim(),
       name: String(item.name || '').trim(),
@@ -856,7 +1047,8 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       customerName: selectedCustomer?.name || '',
       date,
       status,
-      method: status === 'Paid' ? method : '',
+      paidAmount,
+      method: status !== 'Pending' ? method : '',
       notes: notes.trim(),
       total: Number(
         normalizedItems.reduce((sum, line) => sum + invoiceLineTotals(line).total, 0).toFixed(2)
@@ -871,6 +1063,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
         bankUpiId: String(settings?.bankUpiId || '').trim(),
       },
       customerSnapshot: {
+        id: selectedCustomer?.id,
         customerName: selectedCustomer?.name || '',
         customerCompany: selectedCustomer?.company || '',
         customerAddress: selectedCustomer?.address || '',
@@ -886,7 +1079,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
         ...(settings?.address != null ? { sellerAddress: settings.address } : {}),
         ...(settings?.phone != null ? { sellerPhone: settings.phone } : {}),
         ...(settings?.email != null ? { sellerEmail: settings.email } : {}),
-        terms: terms.trim() || 'Due on Receipt',
+        terms: payment.terms,
         ...(dueDate ? { dueDate } : {}),
         roundToRupee: false,
         adjustment: 0,
@@ -895,6 +1088,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   }
 
   async function writeDraft(value, automatic = false) {
+    if (value !== null && invalidDiscount) return false;
     if (draftInFlight.current || saveInFlight.current || draftRevision.current === null) return false;
     draftInFlight.current = true;
     setDraftSaving(true);
@@ -921,17 +1115,17 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   }
 
   useEffect(() => {
-    if (!autoSave || !dirty || saving || draftSaving || finalizedInvoice) return;
+    if (invalidDiscount || !autoSave || !dirty || saving || draftSaving || finalizedInvoice) return;
     const timer = window.setTimeout(() => void writeDraft(editableInvoice, true), 1800);
     return () => window.clearTimeout(timer);
-  }, [autoSave, dirty, editableInvoice, saving, draftSaving, finalizedInvoice]);
+  }, [invalidDiscount, autoSave, dirty, editableInvoice, saving, draftSaving, finalizedInvoice]);
 
   function resetInvoice() {
     attemptedInvoiceId.current = null;
     setFinalizedInvoice(null);
     setCustomerId('');
     setDate(defaultDate);
-    setTerms('Due on Receipt');
+    setPartialAmount('');
     setDueDate('');
     setStatus('Pending');
     setMethod('UPI');
@@ -944,7 +1138,6 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     setProductQuery('');
     setShowOptions(false);
     setStockMessage('');
-    setDiscountNotice('');
     setActionMessage('');
     setPreviewInvoice(null);
     setDraftBaseline(null);
@@ -991,11 +1184,9 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       if (andPrint) setPrintJob({ invoice: saved });
     } catch (error) {
       setActionMessage(error.message);
-      const change = error.rateChange;
-      if (change && window.confirm(change.name + ': ' + currency(change.previous) + ' to ' + currency(change.current) + '. Apply the updated price for review?')) {
-        setItems(previous => previous.map(item => item._rowId === change.lineId ? { ...item, price: change.current } : item));
+      if (error.rateChange) {
         setPreviewInvoice(null);
-        setActionMessage('Updated price applied. Review the invoice before saving again.');
+        await refresh({ force: true });
       }
     } finally {
       saveInFlight.current = false;
@@ -1014,19 +1205,29 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       <p className="text-xs text-slate-500">Service &amp; Repair</p></div>
     <Button kind="outline" onClick={() => onViewService?.(linkedService.id)}>View Service Request</Button>
   </section>;
-  const working = saving || draftSaving || Boolean(printJob);
+  const working = saving || draftSaving || Boolean(printJob || pdfJob);
+  const downloadButton = (
+    <Button kind="outline" disabled={working || (!finalizedInvoice && invalidDiscount)} onClick={() => {
+      const invoice = finalizedInvoice || buildInvoice();
+      setActionMessage('');
+      setPdfJob({ invoice, draft: !finalizedInvoice });
+    }}>
+      <Download size={16} />{pdfJob ? "Downloading..." : "Download PDF"}
+    </Button>
+  );
   const actionBar = <div className="no-print sticky bottom-0 z-30 mt-5 space-y-2 rounded-xl border border-slate-200 bg-white p-3 pb-[max(.75rem,env(safe-area-inset-bottom))] shadow-lg sm:p-4">
     <div className="flex flex-wrap gap-2" role="group" aria-label="Invoice actions">
       <Button kind="outline" className="!border-red-300 !text-red-700" onClick={cancelInvoice} disabled={working}>Cancel</Button>
-      <Button kind="outline" onClick={() => void writeDraft(editableInvoice)} disabled={working || draftRevision.current === null}>Save Draft</Button>
+      <Button kind="outline" onClick={() => void writeDraft(editableInvoice)} disabled={working || invalidDiscount || draftRevision.current === null}>Save Draft</Button>
       <Button kind="outline" onClick={() => {
         setPreviewInvoice(buildInvoice());
         window.scrollTo({ top: 0 });
-      }} disabled={working}><Eye size={16} />Preview Bill</Button>
-      <Button kind="outline" onClick={() => setPrintJob({ invoice: buildInvoice(), draft: true })} disabled={working}><Printer size={16} />Print</Button>
-      <Button kind="outline" title="Choose Save as PDF in the browser dialog" onClick={() => setPrintJob({ invoice: buildInvoice(), draft: true })} disabled={working}><Download size={16} />Download PDF</Button>
-      <Button onClick={() => saveInvoice(false)} disabled={working}><Save size={16} />Save Invoice</Button>
-      <Button onClick={() => saveInvoice(true)} disabled={working}><Printer size={16} />Save &amp; Print</Button>
+      }} disabled={working || invalidDiscount}><Eye size={16} />Preview Bill</Button>
+      <Button kind="outline" onClick={() => setPrintJob({ invoice: buildInvoice(), draft: true })} disabled={working || invalidDiscount}><Printer size={16} />Print</Button>
+      {downloadButton}
+
+      <Button onClick={() => saveInvoice(false)} disabled={working || invalidDiscount}><Save size={16} />Save Invoice</Button>
+      <Button onClick={() => saveInvoice(true)} disabled={working || invalidDiscount}><Printer size={16} />Save &amp; Print</Button>
       <strong className="ml-auto self-center whitespace-nowrap text-sm text-slate-800">{currency(grandTotal)}</strong>
     </div>
     {validationError && <p role="alert" className="text-sm font-semibold text-red-700">{validationError}</p>}
@@ -1049,7 +1250,12 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       <Button onClick={leaveInvoice}>Discard &amp; Exit</Button>
     </div>
   </dialog>;
-  const printDocument = printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />;
+
+  const printDocument = <>
+    {printJob && <InvoicePrintJob job={printJob} customers={customers} settings={settings} close={setPrintJob} />}
+    {pdfJob && <InvoicePdfJob job={pdfJob} customers={customers} settings={settings} close={setPdfJob} />}
+  </>;
+
   const displayedInvoice = finalizedInvoice || previewInvoice;
   const whatsApp = finalizedInvoice && invoiceWhatsAppLink(finalizedInvoice, currency);
   function workspaceKeys(event) {
@@ -1061,6 +1267,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       void writeDraft(editableInvoice);
     } else if (command && key === 'p') {
       event.preventDefault();
+      if (invalidDiscount) return;
       setPrintJob({ invoice: buildInvoice(), draft: true });
     } else if (key === 'escape' && previewInvoice && !cancelDialog.current?.open) {
       setPreviewInvoice(null);
@@ -1070,7 +1277,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       if (key === 'f3') productInput.current?.focus();
       if (key === 'f4') addItem();
       if (key === 'f6') editor.current?.querySelector('[aria-label="Payment Status"]')?.focus();
-      if (key === 'f8') { closeProductSearch(); setPreviewInvoice(buildInvoice()); window.scrollTo({ top: 0 }); }
+      if (key === 'f8' && !invalidDiscount) { closeProductSearch(); setPreviewInvoice(buildInvoice()); window.scrollTo({ top: 0 }); }
     }
   }
 
@@ -1094,7 +1301,8 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
         </div>
       </div>
       {finalizedInvoice ? <div className="no-print mt-5 flex flex-wrap gap-2">
-        <Button kind="outline" onClick={() => setPrintJob({ invoice: finalizedInvoice })} disabled={working}><Printer size={16} />Print / Save PDF</Button>
+        <Button kind="outline" onClick={() => setPrintJob({ invoice: finalizedInvoice })} disabled={working}><Printer size={16} />Print</Button>
+        {downloadButton}
         <Button onClick={resetInvoice} disabled={working}>New Invoice</Button>
         {canViewInvoices && <Button kind="outline" onClick={() => go('invoices')} disabled={working}>All Invoices</Button>}
       </div> : actionBar}
@@ -1108,13 +1316,13 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       <p className="mt-1 text-sm">{finalizedInvoice.id} · {finalizedInvoice.customerName}</p>
       <dl className="my-4 grid grid-cols-2 gap-2 text-sm">
         <dt>Invoice total</dt><dd>{currency(finalizedInvoice.total)}</dd>
-        <dt>Amount received</dt><dd>{currency(finalizedInvoice.status === 'Paid' ? finalizedInvoice.total : 0)}</dd>
-        <dt>Balance due</dt><dd>{currency(finalizedInvoice.status === 'Paid' ? 0 : finalizedInvoice.total)}</dd>
+        <dt>Amount received</dt><dd>{currency(invoicePayment(finalizedInvoice).paidAmount)}</dd>
+        <dt>Balance due</dt><dd>{currency(invoicePayment(finalizedInvoice).balanceDue)}</dd>
         <dt>Payment status</dt><dd>{finalizedInvoice.status}</dd>
       </dl>
       <div className="flex flex-wrap gap-2">
-        <Button kind="outline" onClick={() => { successDialog.current.close(); setPrintJob({ invoice: finalizedInvoice }); }}>Print Invoice</Button>
-        <Button kind="outline" title="Choose Save as PDF in the browser dialog" onClick={() => { successDialog.current.close(); setPrintJob({ invoice: finalizedInvoice }); }}>Download PDF</Button>
+        <Button kind="outline" disabled={working} onClick={() => { successDialog.current.close(); setPrintJob({ invoice: finalizedInvoice }); }}>Print Invoice</Button>
+        {downloadButton}
         {whatsApp && <a className="btn btn-outline" href={whatsApp} target="_blank" rel="noopener noreferrer">Share via WhatsApp</a>}
         <Button kind="outline" onClick={() => successDialog.current.close()}>View Invoice</Button>
         {!serviceRequestId && <Button onClick={resetInvoice}>Create Another Invoice</Button>}
@@ -1129,7 +1337,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
       {linkedServicePanel}
       <Top
         title="Create New Invoice"
-        subtitle="Select products at their sale prices, with editable rates and discounts."
+        subtitle="Select products at configured sale prices and apply eligible discounts."
         action={<div className="flex flex-wrap gap-2">
           <Button kind="outline" className="hidden xl:inline-flex" onClick={() => setSplitPreview((value) => !value)}
             aria-pressed={splitPreview}>{splitPreview ? 'Edit Mode' : 'Split View'}</Button>
@@ -1159,7 +1367,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                 <input className="field" aria-label="Invoice Date" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
               </Field>
               <Field title="Payment Terms">
-                <input className="field" aria-label="Payment Terms" value={terms} maxLength={80} onChange={(event) => setTerms(event.target.value)} />
+                <input className="field" aria-label="Payment Terms" value={payment.terms} readOnly />
               </Field>
               <Field title="Due Date">
                 <input className="field" aria-label="Due Date" type="date" min={date} value={dueDate} onChange={(event) => setDueDate(event.target.value)} />
@@ -1195,6 +1403,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                     <Users size={14} /> Bill To
                   </div>
                   <div className="text-sm font-bold text-[#164d34]">{selectedCustomer.name}</div>
+                  <div className="text-xs muted">Customer ID {selectedCustomer.id}</div>
                   <div className="mt-1 text-xs leading-5 text-[#576c5c]">
                     {[selectedCustomer.company, selectedCustomer.address, selectedCustomer.city, selectedCustomer.state, selectedCustomer.pin].filter(Boolean).join(', ') || 'No address provided'}
                     {selectedCustomer.phone && <span className="block">Phone: {selectedCustomer.phone}</span>}
@@ -1223,13 +1432,13 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-[#587262]">{items.length} line item{items.length !== 1 ? 's' : ''}</span>
                 <Button kind="light" onClick={addItem}>Add Item</Button>
-                {canQuickAdd && <Button kind="outline" onClick={() => setQuickProduct(true)}>Quick Add Product</Button>}
               </div>
             </div>
 
             <div className="p-5 sm:p-6">
               <div className="flex flex-col sm:flex-row items-end gap-3">
                 <div ref={productDropdownRef} className={`relative w-full flex-1 min-w-0 ${showOptions ? 'z-30' : ''}`}>
+                  {stockMessage && <p role="status" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">{stockMessage}</p>}
                   <label htmlFor={productSearchId} className="label">{replacementId.current ? 'Select a product or service for this row' : 'Search by product, category, SKU or barcode'}</label>
                   <div className="relative">
                   <Search size={18} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#758579]" />
@@ -1246,6 +1455,7 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                     aria-activedescendant={activeProduct ? optionId(activeProduct) : undefined}
                     value={productQuery}
                     onChange={(event) => {
+                      setStockMessage('');
                       setProductQuery(event.target.value);
                       setProductIndex(-1);
                       setShowOptions(true);
@@ -1274,7 +1484,8 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                   {showOptions && (
                     <div id={productListId} ref={productListRef} role="listbox" aria-label="Product results" className="absolute top-full left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-[#dce9df] bg-white shadow-xl">
                       {filteredProducts.map((product, resultIndex) => {
-                        const stockWarning = productStockWarning(product);
+                        const status = inventoryStatus(product);
+                        const outOfStock = status === 'Out of stock';
                         return (
                         <button
                           key={product.id}
@@ -1282,22 +1493,23 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                           type="button"
                           tabIndex={-1}
                           role="option"
+                          disabled={outOfStock}
                           aria-selected={resultIndex === activeProductIndex}
-                          className={`flex w-full items-center justify-between gap-3 border-b px-4 py-3 text-left last:border-0 ${resultIndex === activeProductIndex ? "ring-2 ring-inset ring-blue-500" : ""} ${stockWarning ? "border-red-200 bg-red-50 hover:bg-red-100" : resultIndex === activeProductIndex ? "border-[#edf2ee] bg-blue-50" : "border-[#edf2ee] hover:bg-[#f2f9f4]"}`}
-                          title={stockWarning ? `${product.name}: ${stockWarning}` : undefined}
+                          className={`flex w-full items-center justify-between gap-3 border-b px-4 py-3 text-left last:border-0 ${resultIndex === activeProductIndex ? "ring-2 ring-inset ring-blue-500" : ""} ${outOfStock ? "cursor-not-allowed border-red-200 bg-red-50" : resultIndex === activeProductIndex ? "border-[#edf2ee] bg-blue-50" : "border-[#edf2ee] hover:bg-[#f2f9f4]"}`}
+                          title={outOfStock ? `${product.name}: Out of Stock` : undefined}
                           onClick={() => addProduct(product)}
                         >
                           <span className="min-w-0">
-                            <span className={`block text-xs font-bold ${stockWarning ? "text-red-700" : "text-[#075c3b]"}`}>{product.number}</span>
-                            <span className={`block text-sm ${stockWarning ? "font-bold text-red-700" : "text-[#273b2e]"}`}>{product.name}</span>
-                            <span className="block text-xs text-slate-500">{[product.category, product.model, storedHsn(product), unitLabel(product), product.stock !== '' && product.stock != null ? `${product.stock} available` : ''].filter(Boolean).join(' · ')}</span>
-                            {stockWarning && <span className="mt-1 block text-[11px] font-extrabold text-red-700">{stockWarning}</span>}
+                            <span className={`block text-xs font-bold ${outOfStock ? "text-red-700" : "text-[#075c3b]"}`}>{product.number}</span>
+                            <span className={`block text-sm ${outOfStock ? "font-bold text-red-700" : status === "Low stock" ? "font-bold text-amber-700" : "text-[#273b2e]"}`}>{product.name}</span>
+                            <span className="block text-xs text-slate-500">{[product.category, product.model, storedHsn(product), status !== 'Not tracked' ? `${product.stock} ${unitLabel(product)} available` : unitLabel(product)].filter(Boolean).join(' · ')}</span>
                           </span>
                           <span className="shrink-0 text-right">
                             <span className="block text-sm font-bold text-[#174c94]">
                               {productInvoiceRate(product) === null ? 'Price missing' : currency(productInvoiceRate(product)) + ' / ' + unitLabel(defaultSellingOption(product) || product)}
                             </span>
-                            <span className="block text-xs text-slate-500">{inventoryStatus(product)}</span>
+                            {outOfStock ? <span className="inline-block rounded-full bg-red-600 px-2 py-1 text-xs font-bold text-white">Out of Stock</span>
+                              : <span className={status === 'Low stock' ? 'block text-xs font-bold text-amber-700' : 'block text-xs text-slate-500'}>{status}</span>}
                           </span>
                         </button>
                       );})}
@@ -1311,25 +1523,25 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
 
               <div className="mt-3 flex flex-wrap gap-2">
                 <Button kind="outline" onClick={() => openItemSearch(null, true)}>Add Service</Button>
-                {quickProduct && canQuickAdd && <Products admin={admin} quickAdd={{ close: () => setQuickProduct(false), select: product => { setQuickProduct(false); addProduct(product); } }} />}
               </div>
               {removedItem && <p role="status" className="mt-3 text-sm">Item removed. <button type="button" className="text-blue-700 underline" disabled={items.length >= 100} onClick={() => {
                 setItems(previous => [...previous.slice(0, removedItem.index), removedItem.item, ...previous.slice(removedItem.index)]);
                 setRemovedItem(null);
               }}>Undo</button></p>}
-              {stockMessage && <p role="status" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">{stockMessage}</p>}
-              {discountNotice && <p role="alert" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">{discountNotice}</p>}
               {items.length ? (
                 <div className="invoice-items-layout mt-4">
                   <table className="invoice-items-table" aria-label="Invoice items">
-                    <thead><tr>{["Sl.No", "Product / Description", "HSN/SAC", "Unit", "Qty", "Rate", "Amount", "Actions"].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+                    <thead><tr>{["Sl.No", "Product / Description", "HSN/SAC", "Unit", "Qty", "Sale Price", "Amount", "Actions"].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
                     <tbody>
                     {items.map((item, index) => {
                       const product = productById.get(item.productId);
                       const options = sellingOptions(product);
-                      const warning = stockWarnings.get(item.productId);
+                      const review = reviews[index];
+                      const currentOption = options.find(option => option.id === item.sellingUnitId && sameSellingUnit(item, catalogueSaleFields(product, option)));
+                      const warning = stockWarnings.get(item.productId) || (rejectedQuantity?.rowId === item._rowId && rejectedQuantity.warning);
                       const balance = stockDetails.balances.get(item.productId);
-                      const maximumDiscount = maxAllowedLineDiscount(item, item.sellingUnitId && !product?.costRestricted ? null : product);
+                      const maximumDiscount = restricted ? undefined : limits[index].maximum / 100;
+                      const discountError = discountErrors[index];
                       const customStep = item.unit === "custom" && item.quantityPrecision != null ? 10 ** -item.quantityPrecision : null;
                       let quantityError;
                       let consumption;
@@ -1338,38 +1550,46 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                           ? baseQuantityMilli(item.qty, { ...item, factor: item.conversionFactor, precision: item.quantityPrecision }, unitSnapshot(product).unit)
                           : quantityMilli(item.qty, item.unit);
                       } catch (error) { quantityError = error.message; }
-                      return <tr key={item._rowId} data-item-id={item._rowId} className={warning ? "bg-red-50" : undefined}>
+                      return <tr key={item._rowId} data-item-id={item._rowId} className={warning ? "!bg-red-50 [&>td]:!bg-red-50" : undefined}>
                         <td data-label="Item">{index + 1}</td>
                         <td data-label="Product / Description">
                           <strong className="block break-words">{item.name || "Select a product or a service"}</strong>
                           <p className="muted">{item.number}</p>
                           <button type="button" className="py-1 text-blue-700 underline" onClick={() => openItemSearch(item._rowId)}>{item.productId ? "Change product" : "Select product"}</button>
-                          {balance && <p className="muted">{inventoryStatus(product)} · Available {balance.available / 1000} {unitLabel(product)} · Remaining {(balance.available - balance.requested) / 1000} {unitLabel(product)}
+                          {review && <p data-catalogue-review role="alert" className="rounded-lg bg-amber-50 p-2 text-xs font-semibold text-amber-800">
+                            {review.message} {review.sale && <button type="button" className="underline" onClick={() => confirmDraftPrice(item, review.sale)}>Apply new price</button>}
+                          </p>}
+                          {balance && (!item.sellingUnitId || currentOption) && <p className="muted"><span className={inventoryStatus(product) === 'Low stock' ? 'font-semibold text-amber-700' : undefined}>{inventoryStatus(product)}</span>
+                            {' · '}Available {availableInUnit(balance.available, item, product)} {unitLabel(item)}
+                            {' · '}Remaining {availableInUnit(balance.available - balance.requested, item, product)} {unitLabel(item)}
                             {consumption != null && <span className="block">Uses {consumption / 1000} {unitLabel(product)} from stock</span>}</p>}
                           {warning && <p role="status" className="font-semibold text-red-700">{warning}</p>}
                         </td>
                         <td data-label="HSN/SAC">{item.hsnSac || "—"}</td>
-                        <td data-label="Unit">{options.length > 1 || (options.length === 1 && options[0].id !== item.sellingUnitId) ?
-                          <select className="field" aria-label="Selling unit" value={options.some(option => option.id === item.sellingUnitId) ? item.sellingUnitId : ""} onChange={event => {
-                            const option = options.find(unit => unit.id === event.target.value);
-                            if (option) setItems(previous => previous.map(row => row._rowId === item._rowId ? { ...row, ...catalogueSaleFields(product, option), qty: 1, discount: 0 } : row));
-                          }}><option value="" disabled>Choose unit</option>{options.map(option => <option key={option.id} value={option.id}>{unitLabel(option)}</option>)}</select> : unitLabel(item)}</td>
+                        <td data-label="Unit">{options.length > 1 || (options.length === 1 && !currentOption) ?
+                          <select className="field" aria-label="Selling unit" value={currentOption?.id || ""}
+                            onChange={event => changeSellingUnit(item, product, options.find(unit => unit.id === event.target.value))}>
+                            <option value="" disabled>Choose unit</option>
+                            {options.map(option => <option key={option.id} value={option.id}>{unitLabel(option)} · {currency(option.rate)}</option>)}
+                          </select> : unitLabel(item)}</td>
                         <td data-label="Qty">
                           <input className="field" type="number" {...(customStep ? { min: customStep, step: customStep } : quantityAttributes(item.unit))} id={"quantity-" + item._rowId} value={item.qty}
-                            aria-label="Line quantity" aria-invalid={Boolean(quantityError)} onChange={event => changeItem(item._rowId, "qty", event.target.value)}
+                            aria-label="Line quantity" aria-invalid={Boolean(quantityError || warning)} onChange={event => changeItem(item._rowId, "qty", event.target.value)}
                             onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); const next = items[index + 1]; if (next) document.getElementById("quantity-" + next._rowId)?.focus(); else productInput.current?.focus(); } }} />
                           {quantityError && <p className="text-red-700">{quantityError}</p>}
                         </td>
-                        <td data-label="Rate" className="invoice-items-money">{item.price == null || item.price === "" ? <span className="text-red-700">{item.productId ? "Configure price in Products" : "—"}</span> : <span aria-label="Rate">{currency(item.price)}</span>}</td>
+                        <td data-label="Sale Price" className="invoice-items-money">{item.price == null || item.price === "" ? <span className="text-red-700">{item.productId ? "Configure price in Products" : "—"}</span> : <span aria-label="Rate">{currency(item.price)}</span>}</td>
                         <td data-label="Amount" className="invoice-items-money"><strong>{currency(rows[index].amount)}</strong>
-                          <label className="mt-1 block muted">Discount<input className="field" type="number" min="0" step="0.01" max={maximumDiscount} value={item.discount ?? 0} disabled={!item.productId}
+                          <label className="mt-1 block muted">Discount<input aria-invalid={Boolean(discountError)} className={discountError ? 'field !border-red-600 !bg-red-50' : 'field'} type="number" min="0" step="0.01" max={maximumDiscount} value={item.discount ?? 0} disabled={!item.productId}
                             aria-label="Line discount in rupees" onChange={event => changeItem(item._rowId, "discount", event.target.value)} /></label>
+                          {item.productId && !restricted && <small className="block whitespace-normal">
+                            {limits[index].pending ? 'Checking discount limit...' : limits[index].unavailable ? 'Discount limit unavailable' :
+                              'Maximum Allowed Discount ' + currency(maximumDiscount)}
+                          </small>}
+                          {discountError && <p role="alert" className="whitespace-normal text-xs font-semibold text-red-700">{discountError}</p>}
                         </td>
                         <td data-label="Actions"><div className="flex flex-wrap gap-x-2">
-                          <button type="button" className="py-2 text-blue-700 disabled:opacity-40" disabled={!product} onClick={() => duplicateItem(item, product)}>Duplicate</button>
                           <button type="button" className="py-2 text-red-700" onClick={() => removeItem(item._rowId)}>Remove</button>
-                          <button type="button" className="py-2 disabled:opacity-40" disabled={index === 0} onClick={() => moveItem(index, -1)}>Move up</button>
-                          <button type="button" className="py-2 disabled:opacity-40" disabled={index === items.length - 1} onClick={() => moveItem(index, 1)}>Move down</button>
                         </div></td>
                       </tr>;
                     })}
@@ -1393,13 +1613,17 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                 <Field title="Payment Status">
                   <select className="field" aria-label="Payment Status" value={status} onChange={(event) => setStatus(event.target.value)}>
                     <option value="Pending">Pending</option>
+                    <option value="Partially Paid">Partially Paid</option>
                     <option value="Paid">Paid</option>
                   </select>
                 </Field>
+                {status === 'Partially Paid' && <Field title="Amount received">
+                  <input className="field" aria-label="Amount received" type="number" step="0.01" min="0.01" value={partialAmount} onChange={event => setPartialAmount(event.target.value)} />
+                </Field>}
                 <Field title="Payment Method">
                   <select
                     className="field"
-                    disabled={status !== 'Paid'}
+                    disabled={status === 'Pending'}
                     value={method}
                     onChange={(event) => setMethod(event.target.value)}
                   >
@@ -1456,17 +1680,18 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
                     <option value="amount">Amount (₹)</option><option value="percent">Percentage</option>
                   </select>
                   <input id="overall-invoice-discount" aria-label="Overall discount" aria-invalid={!allocation}
-                    className="field" type="number" min="0" step="0.01" value={overallDiscount} onChange={(event) => setOverallDiscount(event.target.value)} />
+                    className={allocation ? 'field' : 'field !border-red-600 !bg-red-50'} type="number" min="0" step="0.01" value={overallDiscount} onChange={(event) => setOverallDiscount(event.target.value)} />
                 </div>
-                {!allocation && <p className="text-xs text-red-700">Discount exceeds the available amount.</p>}
+                <p className="text-xs muted">{checkingLimits ? 'Checking discounts...' : !restricted && 'Maximum Allowed Discount ' + currency(overallMaximum / 100) + ' after item discounts'}</p>
+                {!allocation && !checkingLimits && <p role="alert" className="text-xs font-semibold text-red-700">Enter a valid discount within the remaining limit.</p>}
               </div>
               <div className="flex justify-between gap-3 text-sm">
                 <span className="muted">Paid Amount</span>
-                <strong>{currency(status === 'Paid' ? grandTotal : 0)}</strong>
+                <strong>{currency(payment.paidAmount)}</strong>
               </div>
               <div className="flex justify-between gap-3 text-sm">
                 <span className="muted">Balance</span>
-                <strong>{currency(status === 'Paid' ? 0 : grandTotal)}</strong>
+                <strong>{currency(payment.balanceDue)}</strong>
               </div>
             </div>
             <div className="rounded-xl bg-[#0C1C33] px-4 py-4 text-white">
@@ -1564,7 +1789,7 @@ export function Customers({ admin, initialSearch = "" }) {
   const canDelete = isSuperAdmin || admin?.permissions?.customers?.delete === true;
   const [query, setQuery] = useState(initialSearch), [edit, setEdit] = useState(null), [form, setForm] = useState(blankCustomer), [open, setOpen] = useState(false);
   const filtered = customers.filter((customer) =>
-    [customer.name, customer.company, customer.phone, customer.email, customer.address, customer.city, customer.state, customer.pin]
+    [customer.id, customer.name, customer.company, customer.phone, customer.email, customer.address, customer.city, customer.state, customer.pin]
       .join(' ').toLowerCase().includes(query.toLowerCase())
   );
   function begin(c) {
@@ -1577,7 +1802,7 @@ export function Customers({ admin, initialSearch = "" }) {
     e.preventDefault();
     if (!form.name.trim()) return;
     const { gstin: _legacyGstin, ...customerFields } = form;
-    const entry = { ...customerFields, id: edit || `C${Date.now()}` };
+    const entry = { ...customerFields, id: edit || createCustomerId() };
     persist(rows => {
       if (edit && !rows.some(row => row.id === edit)) throw new Error('Customer was deleted. Reopen the customer list.');
       return edit ? rows.map(x => x.id === edit ? entry : x) : [...rows, entry];
@@ -1601,6 +1826,7 @@ export function Customers({ admin, initialSearch = "" }) {
             <tr key={c.id}>
               <td>
                 <b>{c.name}</b>
+                <div className="text-xs muted">Customer ID {c.id}</div>
                 <div className="text-xs muted">{c.email}
                 </div>
               </td>
@@ -1622,7 +1848,9 @@ export function Customers({ admin, initialSearch = "" }) {
     </div>
     {open && <Modal title={edit ? 'Edit Customer' : 'Add Customer'} onClose={() => !saving && setOpen(false)}>
       {problem && <p role="alert" className="text-red-700">{problem}</p>}
-      <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">{[['name', 'Customer Name *'], ['company', 'Company'], ['city', 'City'], ['state', 'State'], ['phone', 'Phone Number'], ['email', 'Email Address'], ['pin', 'PIN Code'], ['address', 'Address']].map(([k, label]) =>
+      <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">
+        {edit && <Field title="Customer ID"><input className="field" value={edit} readOnly /></Field>}
+        {[['name', 'Customer Name *'], ['company', 'Company'], ['city', 'City'], ['state', 'State'], ['phone', 'Phone Number'], ['email', 'Email Address'], ['pin', 'PIN Code'], ['address', 'Address']].map(([k, label]) =>
         <div key={k} className={k === 'address' ? 'sm:col-span-2' : ''}>
           <Field title={label}><input required={k === 'name'} className="field" value={form[k] || ''} onChange={e => setForm(a => ({ ...a, [k]: e.target.value }))} /></Field>
         </div>
@@ -1636,6 +1864,17 @@ export function Customers({ admin, initialSearch = "" }) {
 export function Products({ admin, initialSearch = "", quickAdd }) {
   const { products, update, refresh } = useStore();
   const [categories, setCategories] = useState([]);
+  const [stockDialog, setStockDialog] = useState(null);
+  const [stockNotice, setStockNotice] = useState(null);
+  const canAdjust = hasAdminPermission(admin, "inventory", "adjust");
+  async function refreshStock(count) {
+    if (count) notifyCatalogueChange();
+    setStockDialog(null);
+    setStockNotice({ message: "Refreshing stock…" });
+    const ok = await refresh({ force: true });
+    setStockNotice(ok ? (count ? { message: "Stock updated for " + count + (count === 1 ? " product." : " products.") } : null)
+      : { error: true, message: (count ? "Stock saved. " : "") + "Unable to refresh balances. Retry before adjusting again." });
+  }
   const [stockFilter, setStockFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("product");
 
@@ -1649,11 +1888,14 @@ export function Products({ admin, initialSearch = "", quickAdd }) {
   const [form, setForm] = useState({ ...blankProduct, productType: "product" });
   const serviceForm = form.productType === "service";
   const [savingProduct, setSavingProduct] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
   const productSavePending = useRef(false);
-  const [stockAtOpen, setStockAtOpen] = useState(null);
+  const [original, setOriginal] = useState(null);
   const [open, setOpen] = useState(Boolean(quickAdd) && canCreate);
 
 const filtered = products.filter(product =>
+  (product.isActive === false) === showArchived &&
   (isServiceProduct(product) ? "service" : "product") === typeFilter &&
   (serviceTab || !stockFilter || inventoryStatus(product) === stockFilter) &&
   [
@@ -1671,8 +1913,9 @@ const filtered = products.filter(product =>
 );
 
   function begin(product) {
+  setFormError("");
   setEdit(product?.id || null);
-  setStockAtOpen(product?.stock ?? null);
+  setOriginal(product || null);
 
   setForm(
     product
@@ -1682,8 +1925,8 @@ const filtered = products.filter(product =>
           productType: isServiceProduct(product)
             ? "service"
             : "product",
-          salePrice: product.salePrice ?? "",
-          ...(isServiceProduct(product) ? { price: productInvoiceRate(product) } : {}),
+          salePrice: productInvoiceRate(product) ?? "",
+          purchasePrice: isSuperAdmin ? productPurchasePrice(product) ?? "" : "",
           stock: product.stock ?? "",
           hsnSac: storedHsn(product),
           ...unitSnapshot(product),
@@ -1691,6 +1934,7 @@ const filtered = products.filter(product =>
       : {
           ...blankProduct,
           productType: typeFilter,
+          ...(!serviceTab ? { inventory: initialInventory(blankProduct), openingStock: "", openingUnit: "purchase" } : {}),
           category: serviceTab ? "Services" : "CCTV Cameras",
         }
   );
@@ -1700,14 +1944,15 @@ const filtered = products.filter(product =>
 
   async function save(event) {
     event.preventDefault();
-    if (edit && (products.find((product) => product.id === edit)?.stock ?? null) !== stockAtOpen) {
-      return alert('Stock changed while this product was open. Reopen it before saving.');
+    setFormError("");
+    if (edit && (products.find((product) => product.id === edit)?.stock ?? null) !== (original?.stock ?? null)) {
+      return setFormError('Stock changed while this product was open. Reopen it before saving.');
     }
 
     const number = String(form.number ?? '').trim();
     const name = String(form.name ?? '').trim();
     if (!name || !number) {
-      return alert('Product number and product name are required.');
+      return setFormError('Product number and product name are required.');
     }
 
     if (productSavePending.current) return;
@@ -1716,49 +1961,53 @@ const filtered = products.filter(product =>
         String(product.number ?? '').trim().toLowerCase() === number.toLowerCase() &&
         product.id !== edit
     );
-    if (same) return alert('A product with this number already exists.');
+    if (same) return setFormError('A product with this number already exists.');
 
-    const price = Number(form.price || 0);
+    let inventory;
+    try {
+      inventory = inventoryConfiguration(form, form.unit, original?.inventory);
+      if (!edit && inventory && form.openingStock !== "" && form.openingStock != null) {
+        baseQuantityMilli(form.openingStock, inventory.purchase, form.unit, true);
+      }
+    } catch (error) { return setFormError(error.message); }
+    const price = inventory ? productInvoiceRate({ ...form, inventory }) : configuredSellingRate({ salePrice: form.salePrice });
+    if (price === null) return setFormError("Enter a valid sale price.");
     const purchasePrice = form.purchasePrice === '' || form.purchasePrice === null || form.purchasePrice === undefined
       ? null : Number(form.purchasePrice);
     if (purchasePrice !== null && (!Number.isFinite(purchasePrice) || purchasePrice < 0)) {
-      return alert('Purchase Price must be a valid, non-negative amount.');
+      return setFormError('Purchase Price must be a valid, non-negative amount.');
     }
-    const hasSalePrice = !serviceForm && form.salePrice !== '' && form.salePrice !== null && form.salePrice !== undefined;
-    const salePrice = hasSalePrice ? Number(form.salePrice) : null;
+    const salePrice = price;
     const stock = form.stock === "" || form.stock == null ? null : Number(form.stock);
     if (serviceForm && (form.inventory || stock !== null)) {
-      return alert("Review inventory and stock before converting this item to a service.");
+      return setFormError("Review inventory and stock before converting this item to a service.");
     }
     try {
       validateHsn(form.hsnSac);
       validateUnit(form);
       paise(price);
-      if (hasSalePrice) paise(salePrice);
       if (purchasePrice !== null) paise(purchasePrice);
+      const pricingError = productPricingError({ ...form, inventory, price, salePrice, purchasePrice });
+      if (pricingError) return setFormError(pricingError);
       if (stock !== null) quantityMilli(stock, form.unit, true);
-    } catch (error) { return alert(error.message); }
+    } catch (error) { return setFormError(error.message); }
 
-    if (!Number.isFinite(price) || price < 0) {
-      return alert('Unit Rate must be a valid, non-negative amount.');
-    }
-    if (hasSalePrice && (!Number.isFinite(salePrice) || salePrice < 0)) {
-      return alert('Sale Price must be a valid, non-negative amount.');
-    }
     if (stock !== null && (!Number.isFinite(stock) || stock < 0)) {
-      return alert('Stock must be a valid, non-negative number.');
+      return setFormError('Stock must be a valid, non-negative number.');
     }
 
     const productFields = { ...form, hsnSac: validateHsn(form.hsnSac), ...validateUnit(form) };
     const entry = {
       ...productFields,
+      ...(inventory ? { inventory } : {}),
+      ...(!edit && inventory ? { openingUnit: "purchase", openingStock: form.openingStock === "" ? null : form.openingStock ?? null } : {}),
       id: edit || `P-${createTemporaryId()}`,
       number,
       name,
       price,
       categoryId: categories.find((category) => category.active && category.name === form.category)?.id || (edit && products.find(item => item.id === edit)?.category === form.category ? products.find(item => item.id === edit)?.categoryId : "") || "",
       purchasePrice, // Stored cost floor for discounts. Null means not configured.
-      salePrice, // null means that a sale price has not been set.
+      salePrice,
       stock,
     };
 
@@ -1769,25 +2018,40 @@ const filtered = products.filter(product =>
       edit
         ? previous.map((product) => product.id === edit ? entry : product)
         : [...previous, entry],
-        { returnSaved: Boolean(quickAdd) }
+        { returnSaved: Boolean(quickAdd), throwOnError: true }
       );
+      if (!saved) return setFormError("Unable to save. Refresh the catalogue and try again.");
+      notifyCatalogueChange();
       if (saved && quickAdd) {
         await refresh();
         quickAdd.select(saved);
       } else if (saved) {
+        setShowArchived(false);
         setTypeFilter(form.productType);
         setStockFilter("");
         setOpen(false);
       }
+    } catch (error) {
+      setFormError(error.message || "Unable to save catalogue pricing.");
     } finally {
       productSavePending.current = false;
       setSavingProduct(false);
     }
   }
 
-  function remove(id) {
-    if (confirm('Delete this product?')) {
-      update('products', (previous) => previous.filter((product) => product.id !== id));
+  async function changeStatus(product) {
+    const active = product.isActive === false;
+    const action = active ? "Restore" : "Archive";
+    if (!confirm(action + " " + product.name + "? Stock and history will be retained.")) return;
+    try {
+      const saved = await update("products", previous => previous, {
+        productStatus: { id: product.id, active }, throwOnError: true,
+      });
+      if (!saved) throw new Error("Refresh the catalogue and try again.");
+      notifyCatalogueChange();
+      setStockNotice({ message: product.name + (active ? " restored." : " archived.") });
+    } catch (error) {
+      setStockNotice({ error: true, message: error.message });
     }
   }
 
@@ -1795,7 +2059,8 @@ const fields = serviceForm
   ? [
       ["number", "Service Number *"],
       ["name", "Service Name *"],
-      ["price", "Service Charge (₹)"],
+      ...(isSuperAdmin ? [["purchasePrice", "Service Cost (₹)"]] : []),
+      ["salePrice", "Service Charge (₹)"],
     ]
   : [
       ["number", "Product Number *"],
@@ -1804,21 +2069,14 @@ const fields = serviceForm
       ["barcode", "Barcode"],
       ["brand", "Brand"],
       ["model", "Model"],
-      ["price", "Unit Rate (₹)"],
-      ...(isSuperAdmin
-        ? [["purchasePrice", "Purchase Price (₹)"]]
-        : []),
-      ["salePrice", "Sale Price (₹)"],
-      ...(!form.inventory && !edit
-        ? [["stock", "Available Stock"]]
-        : []),
+
     ];
   return (
     <>
       <div className={quickAdd ? "hidden" : undefined}>
       <Top
         title="Products & Services"
-        subtitle="Manage product numbers, unit rates, sale prices and stock."
+        subtitle="Manage product numbers, sale prices and stock."
         action={
   canCreate ? (
     <Button onClick={() => begin()}>
@@ -1829,7 +2087,17 @@ const fields = serviceForm
 }
       />
 
-      <InventoryActions admin={admin} products={products} refresh={refresh} categories={categories} setCategories={setCategories} />
+      {canDelete && <label className="mb-3 flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={showArchived} onChange={event => setShowArchived(event.target.checked)} />
+        Show archived items only
+      </label>}
+      {stockDialog && canAdjust && <StockDialog products={products} categories={categories} archived={showArchived} initial={stockDialog.product}
+        close={reload => reload ? refreshStock() : setStockDialog(null)} saved={refreshStock} />}
+      {stockNotice && <p role={stockNotice.error ? "alert" : "status"} className={stockNotice.error ? "mb-3 text-red-700" : "mb-3 text-emerald-800"}>
+        {stockNotice.message} {stockNotice.error && <button type="button" className="underline" onClick={() => refreshStock()}>Retry</button>}
+      </p>}
+      <InventoryActions admin={admin} products={products}
+        onBulk={canAdjust && !serviceTab && products.some(product => inventoryStatus(product) !== "Not tracked") ? () => setStockDialog({}) : null} categories={categories} setCategories={setCategories} />
       <div className="mb-4 grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
         {["In stock", "Low stock", "Out of stock"].map(status => <div key={status} className="panel p-3"><p>{status}</p><strong>{products.filter(item => inventoryStatus(item) === status).length}</strong></div>)}
         <div className="panel p-3"><p>Products</p><strong>{products.filter(item => !isServiceProduct(item)).length}</strong></div>
@@ -1963,15 +2231,19 @@ const fields = serviceForm
 
           {!serviceTab && (
             <td>
-              {product.stock ?? "—"}
-              <span className="ml-2 text-[11px]">
-                {inventoryStatus(product)}
-              </span>
+              {inventoryStatus(product) === "Not tracked" ? "Not tracked" :
+                <span className={`inline-block rounded-lg px-2 py-1 text-xs font-semibold ${inventoryStatus(product) === "Out of stock"
+                  ? "bg-red-50 text-red-700" : inventoryStatus(product) === "Low stock"
+                  ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-800"}`}>
+                  {product.stock} {unitLabel(product)} · {inventoryStatus(product)}
+                </span>}
             </td>
           )}
 
           <td>
             <div className="flex gap-2">
+              {canAdjust && !serviceTab && inventoryStatus(product) !== "Not tracked" &&
+                <Button kind="outline" className="whitespace-nowrap !px-3 !py-2" onClick={() => setStockDialog({ product })}>Update Stock</Button>}
               {canUpdate && (
                 <button
                   type="button"
@@ -1986,11 +2258,10 @@ const fields = serviceForm
               {canDelete && (
                 <button
                   type="button"
-                  title="Delete"
-                  className="btn btn-danger !p-2"
-                  onClick={() => remove(product.id)}
+                  className="btn btn-outline !p-2"
+                  onClick={() => changeStatus(product)}
                 >
-                  <Trash2 size={15} />
+                  {showArchived ? "Restore" : "Archive"}
                 </button>
               )}
             </div>
@@ -2014,38 +2285,26 @@ const fields = serviceForm
               <input className="field" list="inventory-category-options" value={form.category} onChange={(event) => setForm(previous => ({ ...previous, category: event.target.value }))} />
               <datalist id="inventory-category-options">{categories.filter(category => category.active).map(category => <option key={category.id} value={category.name} />)}</datalist>
             </label>
-            <label className="text-sm">Product type<select className="field" value={form.productType || ""} onChange={(event) => setForm(previous => ({ ...previous, productType: event.target.value }))}>
+            <label className="text-sm">Product type<select className="field" value={form.productType || "product"}
+              disabled={Boolean(edit && (original?.inventory || original?.stock != null && original.stock !== ""))}
+              onChange={event => {
+                const productType = event.target.value;
+                setForm(previous => {
+                  const { inventory, openingStock, openingUnit, ...common } = previous;
+                  return productType === "service"
+                    ? { ...common, productType, stock: "", salePrice: inventory?.sellingUnits.find(row => row.id === inventory.defaultId)?.rate ?? common.salePrice }
+                    : { ...common, productType, inventory: initialInventory(common), openingStock: "", openingUnit: "purchase" };
+                });
+              }}>
               <option value="product">Product</option><option value="service">Service</option>
             </select></label>
-            {!serviceForm && (
-  <>
-    <InventoryControls
-      form={form}
-      setForm={setForm}
-      editing={Boolean(edit)}
-      canViewCost={isSuperAdmin}
-    />
-
-    <Field title={form.inventory ? "Base Inventory Unit" : "Unit"}>
-      <BillingUnitFields
-        value={form}
-        onChange={fields =>
-          setForm(previous => ({
-            ...previous,
-            ...fields,
-          }))
-        }
-      />
-    </Field>
-  </>
-)}
             {fields.map(([key, label]) => {
               const numeric = ['price', 'purchasePrice', 'salePrice', 'stock'].includes(key);
               return (
                 <div key={key}>
                   <Field title={label}>
                     <input
-                      required={['number', 'name', 'price'].includes(key)}
+                      required={['number', 'name', 'salePrice'].includes(key)}
                       className="field"
                       type={numeric ? 'number' : 'text'}
                       min={numeric ? 0 : undefined}
@@ -2063,6 +2322,8 @@ const fields = serviceForm
                 </div>
               );
             })}
+            {!serviceForm && <InventoryControls form={form} setForm={setForm} original={original} canViewCost={isSuperAdmin} />}
+            {formError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800 sm:col-span-2">{formError}</p>}
             <div className="flex justify-end sm:col-span-2">
   <button
     type="submit"
@@ -2093,10 +2354,6 @@ export function Payments({ view, admin }) {
   const canUpdate = isSuperAdmin || admin?.permissions?.payments?.update === true;
   const [method, setMethod] = useState('UPI');
   const { pending, paid, collected, outstanding } = financialSummary(invoices);
-  function mark(id) {
-    if (!BILLING_PAYMENT_METHODS.includes(method)) return;
-    update('invoices', a => a.map(x => x.id === id ? { ...x, status: 'Paid', method } : x));
-  }
   return <><Top title="Payments" subtitle="Track paid and outstanding customer invoices." />
     <div className="grid sm:grid-cols-3 gap-4 mb-5"><Metric label="Collected" value={currency(collected)} Icon={Wallet} /><Metric label="Outstanding" value={currency(outstanding)} Icon={Receipt} /><Metric label="Paid Invoices" value={paid.length} Icon={FileText} />
     </div>
@@ -2114,7 +2371,7 @@ export function Payments({ view, admin }) {
             <tr>
               <th>Invoice</th>
               <th>Customer</th>
-              <th>Amount</th>
+              <th>Balance due</th>
               <th>Issue Date</th>
               <th>Action</th>
             </tr>
@@ -2123,11 +2380,11 @@ export function Payments({ view, admin }) {
             <tr key={x.id}>
               <td className="font-bold text-[#067548]">{x.id}</td>
               <td>{x.customerName}</td>
-              <td>{currency(x.total)}</td>
+              <td>{currency(invoicePayment(x).balanceDue)}</td>
               <td>{niceDate(x.date)}</td>
               <td>
                 <div className="flex gap-2">
-                  {canUpdate && <Button kind="light" onClick={() => mark(x.id)}><Check size={14} />Mark Paid</Button>}
+                  {canUpdate && <RecordPayment invoice={x} method={method} update={update} />}
                   {(admin?.role === "superadmin" || admin?.permissions?.invoices?.view === true) && <button className="btn btn-outline !p-2" onClick={() => view(x.id)}><Eye size={16} /></button>}
                 </div>
               </td>
@@ -2277,6 +2534,17 @@ export function Settings({ admin }) {
 
       <form onSubmit={save} className="max-w-4xl space-y-5">
         <fieldset disabled={!canUpdate || saving} className="contents">
+        {isSuperAdmin && <section className="panel p-5 sm:p-6">
+          <h2 className="card-heading mb-3">Invoice branding</h2>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {Object.entries(brandingControls).map(([key, label]) =>
+              <label key={key} className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={brandingVisibility(form)[key]}
+                  onChange={event => setField('invoiceBranding', { ...brandingVisibility(form), [key]: event.target.checked })} />
+                {label}
+              </label>)}
+          </div>
+        </section>}
         <section className="panel p-5 sm:p-6">
           <h2 className="card-heading mb-1">Business Information</h2>
           <p className="muted mb-5 text-xs">Used on your invoice header and seller details.</p>

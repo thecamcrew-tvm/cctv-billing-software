@@ -1,8 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { discountLimit, invoiceDiscountPaise, lineDiscountError, maxAllowedLineDiscount, productPricingError } from "../components/billingDiscountLimit.js";
 import { exactBarcodeMatches, invoiceStockWarnings, invoiceWhatsAppLink, isBillingDate, searchBillingProducts, spreadInvoiceDiscount } from "../lib/smartBilling.js";
 
 const cable = { id: "p1", name: "Cable", barcode: "001234", hsnSac: "005555", model: "Cat6", brand: "Example", unit: "m", stock: 305 };
+
+test("fixed and percentage discounts share each item's remaining allowance", () => {
+  const row = { qty: 2, unit: "nos", price: 1500, purchasePrice: 1000 };
+  assert.equal(maxAllowedLineDiscount(row), 1000);
+  assert.equal(lineDiscountError({ ...row, discount: 1000 }), null);
+  assert.match(lineDiscountError({ ...row, discount: 1000.01 }), /maximum/);
+  assert.match(lineDiscountError({ ...row, discount: -1 }), /Check/);
+  assert.equal(invoiceDiscountPaise("12.50", "percent", 300000), 37500);
+  assert.equal(invoiceDiscountPaise("100.01", "percent", 300000), null);
+  const capacities = [discountLimit(row).maximum - 60000, 0];
+  assert.deepEqual(spreadInvoiceDiscount(invoiceDiscountPaise("400", "amount", 240000), capacities), [40000, 0]);
+  assert.equal(spreadInvoiceDiscount(invoiceDiscountPaise("400.01", "amount", 240000), capacities), null);
+  assert.equal(spreadInvoiceDiscount(invoiceDiscountPaise("20", "percent", 240000), capacities), null);
+});
+
+test("missing cost blocks discounts for both products and services, including restricted catalogue data", () => {
+  for (const isService of [true, false]) {
+    const line = { qty: 1, price: 100, isService, discount: 0.01 };
+    assert.match(lineDiscountError(line, { salePrice: 100, price: 100 }), /configured cost/);
+    assert.equal(maxAllowedLineDiscount(line, { costRestricted: true }), 0);
+    assert.equal(maxAllowedLineDiscount(line, { purchasePrice: 0 }), 100);
+    assert.equal(maxAllowedLineDiscount(line, { purchasePrice: 90 }), 10);
+    assert.match(productPricingError({ price: 200, salePrice: 89, purchasePrice: 90 }), /Sale price/);
+  }
+});
+
+test("unit cost is rounded up only after multiplying by the full quantity", () => {
+  const product = { purchasePrice: 100, inventory: { purchase: { factor: 3 }, sellingUnits: [
+    { id: "single", unit: "m", factor: 1, rate: 50, active: true },
+    { id: "box", unit: "box", factor: 6, rate: 250, active: true },
+  ] } };
+  const line = { sellingUnitId: "single", unit: "m", price: 50, qty: 1 };
+  assert.equal(maxAllowedLineDiscount(line, product), 16.66);
+  assert.equal(maxAllowedLineDiscount({ ...line, qty: 3 }, product), 50);
+  assert.equal(maxAllowedLineDiscount({ ...line, qty: 0.5 }, product), 8.33);
+  assert.equal(maxAllowedLineDiscount({ sellingUnitId: "box", price: 250, qty: 2, unit: "box" }, product), 100);
+  assert.equal(productPricingError(product), null);
+  product.inventory.sellingUnits[1].rate = 199.99;
+  assert.match(productPricingError(product), /Sale price/);
+});
 
 test("searches extended catalogue metadata and preserves leading zeros in barcode matching", () => {
   assert.deepEqual(searchBillingProducts([cable], "Cat6 005555"), [cable]);

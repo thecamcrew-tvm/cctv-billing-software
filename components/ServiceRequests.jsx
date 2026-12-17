@@ -11,7 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   RefreshCw, X, AlertCircle, Wrench, Image as ImageIcon,
   ChevronLeft, ChevronRight, ZoomIn, ExternalLink, Trash2,
-  CheckCircle2, User, Camera, Receipt,
+  User, Camera, Receipt,
 } from "lucide-react";
 import ServiceWorkspace, { STATUS_OPTIONS } from "./ServiceWorkspace";
 import ServiceRequestDrawer, { useServicePanelFocus } from "./ServiceRequestDrawer";

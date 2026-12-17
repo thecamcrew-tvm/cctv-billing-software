@@ -144,12 +144,23 @@ function BillingDashboard({ admin }) {
 
 export default function AdminDashboardPage() {
   const [admin, setAdmin] = useState(null);
+  const [sessionFailed, setSessionFailed] = useState(false);
 
   useEffect(() => {
-    fetch("/api/admin/session", { credentials: "same-origin", cache: "no-store" })
-      .then((response) => response.ok ? response.json() : null)
-      .then((data) => setAdmin(data?.admin || null))
-      .catch(() => setAdmin(null));
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    let active = true;
+    fetch("/api/admin/session", { credentials: "same-origin", cache: "no-store", signal: controller.signal })
+      .then(async response => {
+        if (!active) return;
+        if (response.status === 401) return window.location.replace("/admin/login");
+        const data = response.ok ? await response.json() : null;
+        if (!data?.admin?.id) throw new Error("Session unavailable");
+        if (active) setAdmin(data.admin);
+      })
+      .catch(() => { if (active) setSessionFailed(true); })
+      .finally(() => clearTimeout(timeout));
+    return () => { active = false; clearTimeout(timeout); controller.abort(); };
   }, []);
 
   useEffect(() => {
@@ -166,7 +177,9 @@ export default function AdminDashboardPage() {
     }
   }, []);
 
-  return (
-    <BillingDashboard admin={admin} />
-  );
+  if (sessionFailed) return <main className="panel mx-auto mt-12 max-w-md space-y-4 p-6">
+    <p role="alert">Unable to verify your session. Check your connection and try again.</p>
+    <button className="btn btn-primary" onClick={() => window.location.reload()}>Retry</button>
+  </main>;
+  return <BillingDashboard admin={admin} />;
 }

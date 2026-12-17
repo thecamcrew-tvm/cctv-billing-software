@@ -10,7 +10,6 @@ import {
   ClipboardList,
   Headphones,
   Loader2,
-  LockKeyhole,
   MapPin,
   Camera,
   RefreshCw,
