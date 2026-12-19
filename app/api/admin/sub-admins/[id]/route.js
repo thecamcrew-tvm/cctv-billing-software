@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { INVALID_JSON, readRequestJson } from "@/lib/requestJson";
+import { adminJson as json } from "@/app/api/admin/json";
 import { FieldValue } from "firebase-admin/firestore";
 import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
@@ -7,7 +8,6 @@ import { ADMIN_AUDIT_COLLECTION, adminAuditEntry, writeAdminAuditLog } from "@/l
 import { normalizeStoredAdminRole, ROLES } from "@/lib/adminRoles";
 
 export const runtime = "nodejs";
-const json = (data, status = 200) => NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
 
 export async function DELETE(_request, { params }) {
   const context = await getCurrentBillingAdminContext();
@@ -64,7 +64,8 @@ export async function PATCH(request, { params }) {
   try {
     const { id } = await params;
     if (!/^[a-f\d-]{36}$/i.test(String(id || ""))) return json({ error: "Invalid account ID." }, 400);
-    const body = await request.json();
+    const body = await readRequestJson(request);
+    if (body === INVALID_JSON) return json({ error: "Invalid JSON body." }, 400);
     const ref = getBillingDb().collection("camCrewSubAdmins").doc(id);
     const snapshot = await ref.get();
     if (!snapshot.exists) return json({ error: "Sub-Admin account not found." }, 404);

@@ -1,4 +1,5 @@
 "use client";
+import { canOpenDashboardPage } from "@/lib/adminPermissions";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
@@ -56,13 +57,7 @@ const NAV_ITEMS = NAV_GROUPS.flatMap(([, items]) => items);
 export default function Shell({ page, setPage, children, admin, onSearchSelect }) {
   const { settings } = useStore();
   const isSuperAdmin = admin?.role === "superadmin";
-  const canPage = (id) => {
-    if (isSuperAdmin) return true;
-    const module = id === "new-invoice" ? "newInvoice" : id;
-    if (id === "workshop" && admin?.permissions?.service?.view !== true) return false;
-    if (id === "new-invoice") return (admin?.permissions?.newInvoice?.view === true && admin?.permissions?.newInvoice?.create === true) || admin?.permissions?.invoices?.create === true;
-    return admin?.permissions?.[module]?.view === true;
-  };
+  const canPage = (id) => canOpenDashboardPage(admin, id);
   const visibleNavGroups = NAV_GROUPS.map(([label, items]) => [
     label, items.filter((item) => item.superAdminOnly ? isSuperAdmin : canPage(item.id)),
   ]).filter(([, items]) => items.length);
@@ -269,7 +264,7 @@ export default function Shell({ page, setPage, children, admin, onSearchSelect }
             className="fixed inset-0 z-40 bg-black/50 lg:hidden"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-50 w-[270px] lg:hidden">
+          <aside className="fixed inset-y-0 left-0 z-50 w-[270px] lg:hidden" style={{ overflowY: "auto", scrollbarWidth: "none" }}>
             <button
               type="button"
               aria-label="Close menu"

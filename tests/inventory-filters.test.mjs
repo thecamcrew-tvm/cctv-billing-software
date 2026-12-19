@@ -1,3 +1,4 @@
+import { csvCell } from "../lib/csv.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { inventoryCategories, movementMatcher, stockCandidates, visibleSelection, historyCsv } from "../lib/inventoryFilters.js";
@@ -39,4 +40,13 @@ test("bulk selection keeps existing quantities and selects only visible tracked 
 });
 test("stock CSV preserves commas, quotes and signed numeric changes while escaping spreadsheet formulas", () => {
   assert.equal(historyCsv([['a,"b"', '=SUM(A1)', -5]]), '"a,""b""","\'=SUM(A1)","-5"');
+});
+
+test("CSV exports share quoting while retaining independent formula guards", () => {
+  const cells = ['00"1,\n\u0d15', "CID001", " =1", -2, null];
+  const expected = '"00""1,\n\u0d15","CID001","\' =1","-2",""';
+  assert.equal(historyCsv([cells]), expected);
+  assert.equal(cells.map(csvCell).join(","), expected);
+  assert.equal(csvCell("\uff1d1"), '"\'\uff1d1"');
+  assert.equal(historyCsv([["\uff1d1"]]), '"\uff1d1"');
 });

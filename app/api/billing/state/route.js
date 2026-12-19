@@ -1,3 +1,5 @@
+import { currentPrefix, readSeries, formatInvoiceId } from "@/lib/invoiceNumbers";
+import { INVALID_JSON, readRequestJson } from "@/lib/requestJson";
 import { brandingVisibility } from "@/lib/invoiceBranding";
 import { recordedPayment } from "@/lib/invoicePayment";
 import { saveCustomers } from "@/lib/customerWrites";
@@ -94,6 +96,21 @@ export async function GET(request) {
   try {
     const can = (module, action = "view") => hasAdminPermission(context, module, action);
     const create = can("newInvoice", "create") || can("invoices", "create");
+    const year = request.nextUrl?.searchParams.get("invoiceYear");
+    if (year != null) {
+      if (!create) return json({ error: "Invoice creation permission required." }, 403);
+      if (!/^\d{4}$/.test(year)) return json({ error: "Invalid invoice year." }, 400);
+      const db = getBillingDb();
+      const suggestion = await db.runTransaction(async tx => {
+        const prefix = await currentPrefix(db, tx);
+        const { high } = await readSeries(db, tx, prefix, year);
+        return formatInvoiceId(prefix, year, high + 1);
+      }).catch(error => {
+        if (error.status === 409) return null;
+        throw error;
+      });
+      return json({ suggestion });
+    }
     const invoices = can("invoices") || can("invoices", "print");
     const summary = can("dashboard") || can("reports");
     const overview = can("dashboard") && request.nextUrl?.searchParams.get("view") === "overview";
@@ -118,7 +135,8 @@ export async function POST(request) {
   const context = await getBillingAdminContext(request);
   if (!context) return json({ error: "Login required." }, 401);
   try {
-    const body = await request.json();
+    const body = await readRequestJson(request);
+    if (body === INVALID_JSON) return json({ error: "Invalid JSON body." }, 400);
     const section = body?.section;
     const db = getBillingDb();
 
@@ -229,6 +247,13 @@ export async function POST(request) {
         ...(serviceId ? { serviceRef: db.collection(SERVICE_REQUEST_COLLECTION).doc(serviceId), actor: context } : {}),
       };
       result = await saveBillingRecords(db, section, operations, hasAdminPermission(context, "invoices", "update"), draft, context);
+      // Use committed IDs for both permission filtering and audit references.
+      if (section === "invoices") {
+        let index = 0;
+        for (const op of operations) {
+          if (op.type !== "delete") op.id = result.saved[index++].id;
+        }
+      }
       const invoiceCreation = hasAnyAdminPermission(context, [["newInvoice", "create"], ["invoices", "create"]]);
       if (section === "invoices" && !hasAnyAdminPermission(context, [["invoices", "view"], ["invoices", "print"]])) {
         const created = new Set(operations.filter((op) => op.type === "create").map((op) => op.id));

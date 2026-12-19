@@ -1,5 +1,6 @@
+import { INVALID_JSON, readRequestJson } from "@/lib/requestJson";
 import { randomUUID } from "node:crypto";
-import { NextResponse } from "next/server";
+import { adminJson as json } from "@/app/api/admin/json";
 import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
 import { hashSubAdminPassword } from "@/lib/subAdminPasswords";
@@ -8,7 +9,6 @@ import { writeAdminAuditLog } from "@/lib/adminAudit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-const json = (data, status = 200) => NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
 const isSuper = (context) => context?.role === "superadmin";
 const validEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 
@@ -43,7 +43,8 @@ export async function POST(request) {
   const context = await getCurrentBillingAdminContext();
   if (!isSuper(context)) return json({ error: "Super Admin access required." }, context ? 403 : 401);
   try {
-    const body = await request.json();
+    const body = await readRequestJson(request);
+    if (body === INVALID_JSON) return json({ error: "Invalid JSON body." }, 400);
     const name = String(body?.name || "").trim().slice(0, 100);
     const email = String(body?.email || "").trim().toLowerCase();
     const password = String(body?.password || "");

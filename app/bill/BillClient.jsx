@@ -29,7 +29,7 @@ const initialDetails = {
   invoiceNumber: "INV-2026-025",
   invoiceDate: "2026-10-22",
   customerId: "",
-  customerName: "Vettuthura",
+  customerName: "",
   customerCompany: "",
   customerAddress: "",
   customerCity: "Trivandrum",

@@ -6,7 +6,7 @@ import { useState, useMemo, useEffect, useRef, useId, useCallback } from 'react'
 import { useStore } from '@/lib/store';
 import { csvCell } from '@/lib/csv';
 import { invoicePayment } from "@/lib/invoicePayment";
-import { createTemporaryId, createCustomerId } from '@/lib/browserIds';
+import { createTemporaryId, createCustomerId, createBrowserMutationId } from '@/lib/browserIds';
 import { useUnsavedInvoiceChanges } from '@/lib/useUnsavedInvoiceChanges';
 import BillClient from '@/app/bill/BillClient';
 import { baseQuantityMilli, catalogueSaleFields, defaultSellingOption, inventoryConfiguration, inventoryStatus, sellingOptions } from '@/lib/inventoryUnits';
@@ -661,18 +661,21 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     (customer) => String(customer.id) === String(customerId)
   );
 
-  const invoiceNumber = useMemo(() => {
-    const year = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 4) : defaultDate.slice(0, 4);
-    const prefix = String(settings?.invoicePrefix || 'INV').trim() || 'INV';
-    const prefixWithYear = `${prefix}-${year}-`;
-    const numbers = invoices
-      .map((invoice) => String(invoice.id || ''))
-      .filter((id) => id.startsWith(prefixWithYear))
-      .map((id) => Number(id.slice(prefixWithYear.length)))
-      .filter((value) => Number.isInteger(value) && value >= 0);
-    const nextNumber = Math.max(24, ...numbers) + 1;
-    return `${prefixWithYear}${String(nextNumber).padStart(3, '0')}`;
-  }, [date, defaultDate, invoices, settings?.invoicePrefix]);
+  // The display is provisional. Saving uses a stable request ID, never this suggestion.
+  const invoiceYear = (date || defaultDate).slice(0, 4);
+  const [suggestion, setSuggestion] = useState(null);
+  const invoiceNumber = suggestion?.year === invoiceYear ? suggestion.id : 'Pending';
+  useEffect(() => {
+    if (finalizedInvoice || !/^\d{4}$/.test(invoiceYear)) return;
+    const controller = new AbortController();
+    fetch('/api/billing/state?invoiceYear=' + invoiceYear, { cache: 'no-store', signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (!controller.signal.aborted) setSuggestion({ year: invoiceYear, id: data?.suggestion || 'Pending' });
+      })
+      .catch(() => { if (!controller.signal.aborted) setSuggestion(null); });
+    return () => controller.abort();
+  }, [invoiceYear, finalizedInvoice, settings?.invoicePrefix]);
 
   const filteredProducts = useMemo(() => {
     const matches = searchBillingProducts(products, productQuery, servicesOnly);
@@ -1024,9 +1027,6 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
     ) {
       return invalid('Check item descriptions, quantities, rates and discounts.');
     }
-    if (invoices.some((invoice) => invoice.id === number)) {
-      return invalid('This invoice number already exists. Refresh and review the existing invoice.');
-    }
     setValidationError('');
     return buildInvoice(number);
   }
@@ -1160,13 +1160,15 @@ export function NewInvoice({ go, admin, registerLeave, serviceRequestId, onViewS
   async function saveInvoice(andPrint) {
     if (saveInFlight.current || draftInFlight.current || finalizedInvoice) return;
     closeProductSearch();
-    const invoiceData = prepareInvoice(attemptedInvoiceId.current || invoiceNumber);
+    const invoiceData = prepareInvoice(invoiceNumber);
     if (!invoiceData) return;
-    attemptedInvoiceId.current = invoiceData.id;
+
     saveInFlight.current = true;
     setSaving(true);
     setActionMessage('');
     try {
+      attemptedInvoiceId.current ??= createBrowserMutationId();
+      invoiceData.id = attemptedInvoiceId.current;
       const saved = await update('invoices', (previous) => {
         if (previous.some((invoice) => invoice.id === invoiceData.id)) throw new Error('An invoice with this number already exists.');
         return [invoiceData, ...previous];

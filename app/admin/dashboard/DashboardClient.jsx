@@ -1,9 +1,10 @@
 "use client";
 
+import { canOpenDashboardPage } from "@/lib/adminPermissions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { StoreProvider } from "@/lib/store";
 import Shell from "@/components/Shell";
-import ServiceRequests from "@/components/ServiceRequests";
+import dynamic from "next/dynamic";
 import {
   Dashboard,
   Invoices,
@@ -15,9 +16,19 @@ import {
   Reports,
   Settings,
 } from "@/components/Pages";
-import SubAdminManagement from "@/components/SubAdminManagement";
-import Workshop from "@/components/Workshop";
 import { validServiceInvoiceId } from "@/lib/serviceInvoice";
+
+function ScreenUnavailable() {
+  return <div role="alert">
+    <p>Unable to load this screen. Check your connection and reload to try again.</p>
+    <button className="btn btn-primary" onClick={() => window.location.reload()}>Reload</button>
+  </div>;
+}
+
+const loading = () => <p role="status">Loading your workspace...</p>;
+const ServiceRequests = dynamic(() => import("@/components/ServiceRequests").catch(() => ScreenUnavailable), { loading });
+const Workshop = dynamic(() => import("@/components/Workshop").catch(() => ScreenUnavailable), { loading });
+const SubAdminManagement = dynamic(() => import("@/components/SubAdminManagement").catch(() => ScreenUnavailable), { loading });
 
 function BillingDashboard({ admin }) {
   const [page, setPage] = useState("dashboard");
@@ -28,15 +39,7 @@ function BillingDashboard({ admin }) {
   const beforeLeave = useRef(null);
   const registerLeave = useCallback((guard) => { beforeLeave.current = guard; }, []);
 
-  const canPage = (nextPage) => {
-    if (admin?.role === "superadmin") return true;
-    const module = nextPage === "new-invoice" ? "newInvoice" : nextPage;
-    if (nextPage === "admin-management") return false;
-    if (nextPage === "invoice-detail") return admin?.permissions?.invoices?.view === true;
-    if (nextPage === "workshop" && admin?.permissions?.service?.view !== true) return false;
-    if (nextPage === "new-invoice") return (admin?.permissions?.newInvoice?.view === true && admin?.permissions?.newInvoice?.create === true) || admin?.permissions?.invoices?.create === true;
-    return admin?.permissions?.[module]?.view === true;
-  };
+  const canPage = (id) => canOpenDashboardPage(admin, id);
 
   useEffect(() => {
     if (!admin) return;

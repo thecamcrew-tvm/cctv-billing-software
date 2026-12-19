@@ -1,3 +1,5 @@
+import { SERIES } from "@/lib/invoiceNumbers";
+import { INVALID_JSON, readRequestJson } from "@/lib/requestJson";
 import { NextResponse } from "next/server";
 import { getBillingDb } from "@/lib/firebaseAdminBilling";
 import { getBillingAdminContext } from "@/lib/billingServerAuth";
@@ -21,8 +23,12 @@ export async function POST(request) {
   if (context.role !== "superadmin") return reply({ error: "Super Admin access required." }, 403);
 
   try {
-    const payload = await request.json();
+    const payload = await readRequestJson(request);
+    if (payload === INVALID_JSON) return reply({ error: "Invalid JSON body." }, 400);
     const state = payload?.state;
+    if (!state || typeof state !== "object" || Array.isArray(state)) {
+      return reply({ error: "Invalid import state." }, 400);
+    }
     assertPlainObject(state);
 
     const total = ["invoices", "customers", "products"].reduce((sum, section) => {
@@ -38,7 +44,7 @@ export async function POST(request) {
     assertPlainObject(state.settings || {});
     const marker = db.doc("camCrewConfig/initialImport");
     const imported = await db.runTransaction(async transaction => {
-      const checks = await Promise.all(Object.values(SECTION_COLLECTIONS).map(name => transaction.get(db.collection(name).limit(1))));
+      const checks = await Promise.all([...Object.values(SECTION_COLLECTIONS), SERIES, "camCrewInvoiceSubmissions"].map(name => transaction.get(db.collection(name).limit(1))));
       const [settings, priorImport] = await Promise.all([transaction.get(db.doc(SETTINGS_DOC_PATH)), transaction.get(marker)]);
       if (checks.some(snapshot => !snapshot.empty) || settings.exists || priorImport.exists) return false;
     for (const [section, collectionName] of Object.entries(SECTION_COLLECTIONS)) {

@@ -76,3 +76,25 @@ test("Sub-Admin DELETE rejects unauthorized, protected and malformed targets and
     delete globalThis.adminDeleteFixture;
   }
 });
+
+test("Admin JSON keeps the status, payload and no-store header without adding cookies", { skip: !modules.registerHooks }, async () => {
+  const hooks = modules.registerHooks({
+    resolve(name, context, next) {
+      if (name === "server-only") return { url: "data:text/javascript,export{}", shortCircuit: true };
+      return next(name === "next/server" ? "next/server.js" : name, context);
+    },
+  });
+  try {
+    const { adminJson } = await import("../app/api/admin/json.js?contract");
+    for (const status of [undefined, 201, 400, 401, 403, 404, 409, 413, 503]) {
+      const payload = status >= 400 ? { error: "Unavailable" } : { success: true };
+      const response = adminJson(payload, status);
+      assert.equal(response.status, status ?? 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("set-cookie"), null);
+      assert.deepEqual(await response.json(), payload);
+    }
+  } finally {
+    hooks.deregister();
+  }
+});

@@ -1,6 +1,6 @@
 import { applyServiceWorkUpdate, formatServiceEquipmentEvent, getCollectedEquipment, workSnapshot } from "@/lib/serviceWorkUpdates";
 
-import { NextResponse } from "next/server";
+import { adminJson as reply } from "@/app/api/admin/json";
 import {
   FieldPath,
   FieldValue,
@@ -62,13 +62,6 @@ async function requireAdmin(action) {
   }
 
   return context;
-}
-
-function reply(value, status = 200) {
-  return NextResponse.json(value, {
-    status,
-    headers: { "Cache-Control": "no-store" },
-  });
 }
 
 function asText(value, max) {

@@ -1,6 +1,6 @@
 import { applyServiceWorkUpdate, workSnapshot } from "@/lib/serviceWorkUpdates";
 import { GET as listServiceRequests, DELETE as deleteServiceRequest } from "../client-requests/route.js";
-import { NextResponse } from "next/server";
+import { adminJson as reply } from "@/app/api/admin/json";
 import { FieldValue } from "firebase-admin/firestore";
 import { getCurrentBillingAdminContext } from "@/lib/billingServerAuth";
 import { hasAdminPermission } from "@/lib/adminPermissions";
@@ -23,12 +23,6 @@ async function requireAdmin(action) {
   if (!context) return null;
   if (!hasAdminPermission(context, "service", action)) return false;
   return context;
-}
-
-function reply(value, status = 200) {
-  return NextResponse.json(value, {
-    status, headers: { "Cache-Control": "no-store" },
-  });
 }
 
 function asText(value, max) {

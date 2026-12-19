@@ -1,5 +1,5 @@
 import { initializeApp, applicationDefault } from "firebase-admin/app";
-import { getFirestore, Timestamp, GeoPoint, DocumentReference, FieldPath } from "firebase-admin/firestore";
+import { getFirestore, Timestamp, GeoPoint, DocumentReference } from "firebase-admin/firestore";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";

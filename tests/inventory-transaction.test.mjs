@@ -1,4 +1,5 @@
-﻿import test from "node:test";
+import { SERIES, seriesKey } from "../lib/invoiceNumbers.js";
+import test from "node:test";
 import assert from "node:assert/strict";
 import * as modules from "node:module";
 import { resolve } from "node:path";
@@ -19,15 +20,20 @@ test("real writer allocates mixed units atomically using a mock Firestore transa
     const { saveBillingRecords } = await import("../lib/billingRecordWrites.js");
     const docs = new Map([["camCrewCustomers/c1", { name: "Fixture customer" }]]);
     const snapshot = (path) => ({ id: path.split("/").at(-1), exists: docs.has(path), data: () => docs.get(path), get: (key) => docs.get(path)?.[key] });
+    const counter = SERIES + "/" + seriesKey("INV", "2026");
+    docs.set(counter, { prefix: "INV", year: "2026", high: 24 });
+    docs.set(counter + "/issued/24", { number: 24 });
     let head = Promise.resolve(), auto = 0;
     const db = {
-      collection: (name) => ({ doc: (id = "auto-" + ++auto) => ({ id, path: name + "/" + id }), select: () => ({ query: name }) }),
+      collection: (name) => ({ doc: (id = "auto-" + ++auto) => ({ id, path: name + "/" + id }), select: () => ({ query: name }), orderBy: () => ({ limit: () => ({ latest: name }) }) }),
       runTransaction(fn) {
         const job = head.then(async () => {
           const writes = new Map();
           const tx = {
             get: async (ref) => {
               assert.equal(writes.size, 0, "read before writes");
+              if (ref.latest) return { docs: [...docs.keys()].filter(path => path.startsWith(ref.latest + "/"))
+                .map(snapshot).sort((a,b) => b.data().number - a.data().number).slice(0, 1) };
               return ref.query ? { docs: [...docs.keys()].filter(path => path.startsWith(ref.query + "/")).map(snapshot) } : snapshot(ref.path);
             },
             set: (ref, value) => writes.set(ref.path, value),
@@ -101,6 +107,8 @@ test("real writer allocates mixed units atomically using a mock Firestore transa
 
     const invoice = createInvoice("INV-MIXED", [["meter", "m", 15.5, 30], ["roll", "roll", 1, 8500]]);
     const result = await saveBillingRecords(db, "invoices", [invoice], true, null, actor);
+    assert.equal(result.saved[0].id, "INV-2026-025");
+    const issuedId = result.saved[0].id;
     assert.equal(result.saved[0].total, 8965);
     assert.equal(result.saved[0].billMetadata.terms, "Due on Receipt");
     const paymentRow = { ...result.saved[0], id: "INV-PAYMENT" };
@@ -146,7 +154,7 @@ test("real writer allocates mixed units atomically using a mock Firestore transa
     assert.equal(docs.get(productPath).isActive, true);
     assert.equal(docs.get(productPath).stock, 289.5);
     assert.deepEqual([...docs.entries()].filter(([key]) => key.startsWith("camCrewStockMovements/")), historyBefore);
-    assert.deepEqual(docs.get("camCrewInvoices/INV-MIXED"), result.saved[0]);
+    assert.deepEqual(docs.get("camCrewInvoices/INV-2026-025"), result.saved[0]);
     await saveBillingRecords(db, "products", [{ type: "set", id: "cable", expectedStock: 289.5,
       value: { ...revised, purchasePrice: current.purchasePrice } }], true, null, actor);
     const saved = result.saved[0];
@@ -156,10 +164,10 @@ test("real writer allocates mixed units atomically using a mock Firestore transa
     await assert.rejects(saveBillingRecords(db, "invoices", [stale], true, null, actor),
       error => error.status === 409 && error.rateChange.current === 35);
     const updated = { ...result.saved[0], items: result.saved[0].items.map((line, index) => index ? line : { ...line, qty: 20.5 }) };
-    await saveBillingRecords(db, "invoices", [{ type: "set", id: invoice.id, value: updated }], true, null, actor);
+    await saveBillingRecords(db, "invoices", [{ type: "set", id: issuedId, value: updated }], true, null, actor);
     assert.equal(docs.get(productPath).stock, 284.5);
     assert.deepEqual([...docs.values()].filter(row => row.before !== undefined).map(row => row.change), [610, -320.5, -5]);
-    assert.equal(docs.get("camCrewInvoices/INV-MIXED").items[0].price, 30);
+    assert.equal(docs.get("camCrewInvoices/INV-2026-025").items[0].price, 30);
     stale.value.items[0].price = 35;
     const repriced = await saveBillingRecords(db, "invoices", [stale], true, null, actor);
     assert.equal(repriced.saved[0].total, 446.25);
@@ -193,24 +201,24 @@ test("real writer allocates mixed units atomically using a mock Firestore transa
     const linkedResult = await saveBillingRecords(db, "invoices", [linked], true, draft, actor);
     assert.equal(linkedResult.saved[0].serviceRequestId, "SR-1");
     assert.equal(linkedResult.saved[0].total, 920);
-    assert.equal(docs.get(serviceRef.path).billingInvoiceId, linked.id);
+    assert.equal(docs.get(serviceRef.path).billingInvoiceId, linkedResult.saved[0].id);
     assert.equal(docs.get(draftRef.path).revision, 5);
     assert.equal(docs.get(draftRef.path).draft, null);
     assert.equal(docs.get(productPath).stock, 59.75);
     await assert.rejects(saveBillingRecords(db, "invoices", [linked], true, draft, actor), /already has an invoice/);
     assert.equal(docs.get(productPath).stock, 59.75);
-    await assert.rejects(saveBillingRecords(db, "invoices", [{ type: "delete", id: linked.id }], true, null, actor), /Linked service invoices/);
+    await assert.rejects(saveBillingRecords(db, "invoices", [{ type: "delete", id: linkedResult.saved[0].id }], true, null, actor), /Linked service invoices/);
     const product = docs.get(productPath);
     docs.set(productPath, { ...product, inventory: { ...product.inventory,
       sellingUnits: product.inventory.sellingUnits.map(option => option.id === "roll" ? { ...option, factor: 350 } : option),
     } });
-    const deletion = { type: "delete", id: invoice.id, value: { inventoryAllocations: [{ id: "cable", quantity: 999 }] } };
+    const deletion = { type: "delete", id: issuedId, value: { inventoryAllocations: [{ id: "cable", quantity: 999 }] } };
     await saveBillingRecords(db, "invoices", [deletion], true, null, actor);
-    assert.equal(docs.has("camCrewInvoices/" + invoice.id), false);
+    assert.equal(docs.has("camCrewInvoices/" + issuedId), false);
     assert.equal(docs.get(productPath).stock, 385.25);
     await saveBillingRecords(db, "invoices", [deletion], true, null, actor);
     assert.equal(docs.get(productPath).stock, 385.25);
-    assert.deepEqual([...docs.values()].filter(row => row.type === "invoice_restore").map(row => [row.reference, row.change]), [[invoice.id, 325.5]]);
+    assert.deepEqual([...docs.values()].filter(row => row.type === "invoice_restore").map(row => [row.reference, row.change]), [[issuedId, 325.5]]);
     docs.set("camCrewProducts/unnumbered", { id: "unnumbered", name: "Legacy item", price: 90, stock: 0, unit: "nos" });
     await saveBillingRecords(db, "products", [{ type: "set", id: "unnumbered", expectedStock: 0,
       value: { ...docs.get("camCrewProducts/unnumbered"), number: "00047" } }], true, null, actor);
